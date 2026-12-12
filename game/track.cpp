@@ -68,6 +68,10 @@ void Track::makeSpline() {
         Vec3 a{p0.x, p0.y, p0.z}, b{p1.x, p1.y, p1.z}, c{p2.x, p2.y, p2.z}, d{p3.x, p3.y, p3.z};
         for (int k = 0; k < 400; k++) dense.push_back(catmullRom(a, b, c, d, k / 400.0f));
     }
+    finishSamples(dense);
+}
+
+void Track::finishSamples(const std::vector<Vec3>& dense) {
     // Resample at a constant 2 m spacing.
     const float step = 2.0f;
     samples.clear();
@@ -627,11 +631,24 @@ void Track::buildFacilities(const TrackMaterials& M, CollisionWorld& W, MeshData
 }
 
 // ------------------------------------------------------------------ build
+const char* trackName(int kind) { return kind == TRACK_CITY ? "Ночной город" : "Загородная трасса"; }
+
 void Track::build(const TrackMaterials& mats, CollisionWorld& world) {
-    makeSpline();
     world.clear();
     lamps.clear();
     MeshData all;
+    if (kind == TRACK_CITY) {
+        halfWidth = 8.0f;
+        vergeWidth = 4.5f;
+        buildCity(mats, world, all);
+        all.finish();
+        world.build(8.0f);
+        chunks = splitGrid(all, 160.0f);
+        return;
+    }
+    halfWidth = 6.0f;
+    vergeWidth = 8.5f;
+    makeSpline();
     buildRoad(mats, world, all);
     buildBarriers(mats, world, all);
     buildTerrain(mats, world, all);

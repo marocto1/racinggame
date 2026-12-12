@@ -211,6 +211,67 @@ int main() {
         CHECK(off < track.halfWidth + track.vergeWidth + 0.5f, "went through the wall (%.1f m)", off);
     }
 
+    // 7) Night city: build it, drive a lap on the route (incl. the elevated deck), hit a curb wall.
+    {
+        auto c0 = std::chrono::steady_clock::now();
+        CollisionWorld cw;
+        Track city;
+        city.kind = TRACK_CITY;
+        city.build(tm, cw);
+        size_t ctris = 0;
+        for (auto& c : city.chunks) ctris += c.i.size() / 3;
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+        float maxY = 0;
+        for (auto& sm : city.samples) maxY = std::max(maxY, sm.pos.y);
+        printf("city: route %.0f m, %zu chunks, %zu render tris, %zu collision tris, %zu walls, %zu lamps, deck %.1f m high, build %.0f ms\n",
+               city.totalLength, city.chunks.size(), ctris, cw.triangleCount(), cw.wallCount(), city.lamps.size(), maxY, ms);
+        CHECK(city.totalLength > 2500 && city.totalLength < 3500, "city route length %.0f", city.totalLength);
+        CHECK(maxY > 7.5f, "no elevated section (%.1f m)", maxY);
+
+        TrackSample cs = city.sampleAt(city.totalLength - 30);
+        Vehicle a;
+        a.reset(cs.pos, std::atan2(cs.dir.x, cs.dir.z));
+        Autopilot ap;
+        int last = city.nearestSample(a.pos);
+        float t = 0, dist = 0, maxOff = 0, minY = 1e9f, topY = -1e9f;
+        int hits = 0;
+        bool done = false;
+        for (int i = 0; i < 360 * 400 && !done; i++) {
+            a.step(ap.drive(a, city), cw, dt);
+            t += dt;
+            int sI = city.nearestSample(a.pos, last);
+            int N = (int)city.samples.size(), ds = sI - last;
+            if (ds < -N / 2) ds += N;
+            if (ds > N / 2) ds -= N;
+            dist += ds * 2.0f;
+            last = sI;
+            if (a.wallImpact > 1.0f) hits++;
+            maxOff = std::max(maxOff, std::fabs(dot(a.pos - city.samples[sI].pos, city.samples[sI].right)));
+            minY = std::min(minY, a.pos.y - city.samples[sI].pos.y);
+            topY = std::max(topY, a.pos.y);
+            if (dist >= city.totalLength) done = true;
+            if (!isFinite(a.pos)) { printf("NaN!\n"); failures++; break; }
+        }
+        printf("city lap: %.2f s (avg %.0f km/h), max offset %.1f m, wall hits %d, min CoM-road %.2f, highest %.1f m\n", t,
+               city.totalLength / std::max(t, 1.0f) * 3.6f, maxOff, hits, minY, topY);
+        CHECK(done, "autopilot did not finish a city lap");
+        CHECK(minY > 0.2f, "car sank into the city road (%.2f)", minY);
+        CHECK(topY > 7.5f, "car never drove over the deck (%.1f)", topY);
+
+        // Drive across the street into the curb: the wall has to stop the car.
+        TrackSample ws = city.sampleAt(200);
+        Vehicle w;
+        w.reset(ws.pos, std::atan2(ws.dir.x, ws.dir.z) + 1.3f);
+        VehicleControls c;
+        c.throttle = 1;
+        c.absoluteSteer = true;
+        float imp = 0;
+        for (int i = 0; i < 360 * 4; i++) { w.step(c, cw, dt); imp = std::max(imp, w.wallImpact); }
+        float off = std::fabs(dot(w.pos - ws.pos, ws.right));
+        printf("city wall: impact %.1f m/s, final offset %.1f m (curb at %.1f)\n", imp, off, city.halfWidth);
+        CHECK(imp > 2.0f && off < city.halfWidth + 0.5f, "car left the street (%.1f m)", off);
+    }
+
     // Dump the layout for a top-down picture.
     FILE* f = fopen("/tmp/track_layout.txt", "w");
     if (f) {

@@ -70,7 +70,7 @@ struct Options {
     std::string shot;      // write a screenshot after `frames` frames and exit
     int frames = 0;
     int cam = 0;
-    int tod = 0;
+    int tod = -1;          // -1: day on the circuit, night in the city
     float startDist = -30;
     bool demo = false;     // autopilot drives
     std::string script;    // "drift": autopilot, then a handbrake drift before the shot
@@ -90,6 +90,7 @@ struct Options {
     float renderScale = 0;  // 0 = automatic
     std::string testScreen;  // shot mode: "pause" or "kbd" (phone UI screenshots)
     int car = -1;            // which car (--car), -1 = from settings
+    int track = -1;          // --track city|circuit, -1 = from settings
 };
 
 Options parseArgs() {
@@ -124,6 +125,7 @@ Options parseArgs() {
         else if (a == "--rscale") o.renderScale = (float)atof(next());
         else if (a == "--screen") o.testScreen = next();
         else if (a == "--car") o.car = atoi(next());
+        else if (a == "--track") { std::string t = next(); o.track = t == "city" ? TRACK_CITY : (t == "circuit" ? TRACK_CIRCUIT : std::clamp(atoi(t.c_str()), 0, TRACK_COUNT - 1)); }
     }
     return o;
 }
@@ -228,6 +230,8 @@ private:
     void applyPaint();
     bool loadCarModel(int car, int lod = 0);
     void selectCar(int car, bool respawn);
+    void loadTrack(int kind);
+    int trackKind_ = TRACK_CITY;
     void applyDriveMode();
     int pbrMaterial(const GltfPart& p);
     // online & menus
@@ -316,7 +320,7 @@ private:
     bool padPressed(bool now, bool before) const { return now && !before; }
 
     enum Screen { SCREEN_MENU, SCREEN_GAME, SCREEN_PAUSE };
-    enum MenuItem { MI_NICK, MI_CAR, MI_MODE, MI_WEATHER, MI_SINGLE, MI_HOST, MI_JOIN, MI_EXIT, MI_COUNT };
+    enum MenuItem { MI_NICK, MI_CAR, MI_MODE, MI_WEATHER, MI_TRACK, MI_SINGLE, MI_HOST, MI_JOIN, MI_EXIT, MI_COUNT };
     int screen_ = SCREEN_MENU, menuSel_ = MI_SINGLE, pauseSel_ = 0;
     std::string nick_ = "Игрок", ipText_, menuStatus_;
     int port_ = NET_DEFAULT_PORT;
@@ -394,12 +398,14 @@ bool Game::init(const Options& o) {
     screen_ = (o.menu || o.shot.empty()) ? SCREEN_MENU : SCREEN_GAME;
     if (o.host || !o.join.empty()) { screen_ = SCREEN_GAME; startOnline(o.host); }
     cam_ = std::clamp(o.cam, 0, CAM_COUNT - 1);
-    tod_ = std::clamp(o.tod, 0, 2);
-    hour_ = tod_ == 0 ? 13.0f : (tod_ == 1 ? 18.6f : 23.0f);
-    if (o.hour >= 0) hour_ = std::fmod(o.hour, 24.0f);
     if (o.mode >= 0) driveMode_ = o.mode ? MODE_DRIFT : MODE_NORMAL;
     if (o.weather >= 0) weather_ = std::clamp(o.weather, 0, 2);
     if (o.car >= 0) carId_ = std::clamp(o.car, 0, CAR_COUNT - 1);
+    if (o.track >= 0) trackKind_ = o.track;
+    if (trackKind_ != track_.kind) loadTrack(trackKind_);
+    tod_ = o.tod >= 0 ? std::clamp(o.tod, 0, 2) : (trackKind_ == TRACK_CITY ? 2 : 0);
+    hour_ = tod_ == 0 ? 13.0f : (tod_ == 1 ? 18.6f : 23.0f);
+    if (o.hour >= 0) hour_ = std::fmod(o.hour, 24.0f);
     selectCar(carId_, false);
     applyDriveMode();
     updateWeather(0, true);
@@ -453,6 +459,34 @@ void Game::createContent() {
     tm_.darkMetal = mat({0.05f, 0.05f, 0.055f}, 0.5f, 0.5f);
     tm_.seats = mat({1, 1, 1}, 0.7f);
 
+    // Night city. Facades, shop fronts, signs and billboards glow where their
+    // texture is bright (texture mode 3); the glow is scaled with the street lamps.
+    {
+        auto tex = [&](const TextureImage& t) { return g.createTexture(t.rgba.data(), t.w, t.h, true, true); };
+        int tStreet = tex(makeStreetTexture()), tSide = tex(makeSidewalkTexture()), tRoof = tex(makeRoofTexture());
+        int tFac[4];
+        for (int k = 0; k < 4; k++) tFac[k] = tex(makeFacadeTexture(k, 11 + k * 7));
+        int tStore = tex(makeStorefrontTexture()), tSign = tex(makeSignAtlas()), tBill = tex(makeBillboardTexture());
+        tm_.street = mat({1, 1, 1}, 0.62f, 0, 0.18f, tStreet);
+        tm_.sidewalk = mat({1, 1, 1}, 0.8f, 0, 0.04f, tSide);
+        tm_.roof = mat({1, 1, 1}, 0.9f, 0, 0, tRoof);
+        tm_.facade0 = mat({1, 1, 1}, 0.12f, 0.2f, 0.85f, tFac[0]);
+        tm_.facade1 = mat({1, 1, 1}, 0.8f, 0, 0.05f, tFac[1]);
+        tm_.facade2 = mat({1, 1, 1}, 0.85f, 0, 0.03f, tFac[2]);
+        tm_.facade3 = mat({1, 1, 1}, 0.35f, 0.3f, 0.5f, tFac[3]);
+        tm_.storefront = mat({1, 1, 1}, 0.2f, 0, 0.45f, tStore);
+        tm_.sign = mat({1, 1, 1}, 0.4f, 0, 0.1f, tSign, 1, {0, 0, 0}, false);
+        tm_.billboard = mat({1, 1, 1}, 0.35f, 0, 0.1f, tBill, 1, {0, 0, 0}, false);
+        for (int id : {tm_.facade0, tm_.facade1, tm_.facade2, tm_.facade3, tm_.storefront, tm_.sign, tm_.billboard}) g.material(id).textureMode = 3;
+        tm_.linePaint = mat(srgb(0.86f, 0.86f, 0.83f), 0.55f, 0, 0.1f);
+        tm_.trafficRed = mat({0.3f, 0.02f, 0.02f}, 0.2f, 0, 0.3f, -1, 1, {22, 1.2f, 0.6f}, false);
+        tm_.trafficGreen = mat({0.02f, 0.3f, 0.1f}, 0.2f, 0, 0.3f, -1, 1, {0.6f, 18, 6}, false);
+        tm_.trafficAmber = mat({0.3f, 0.2f, 0.02f}, 0.2f, 0, 0.3f, -1, 1, {18, 9, 0.6f}, false);
+        tm_.beacon = mat({0.3f, 0.01f, 0.01f}, 0.3f, 0, 0, -1, 1, {30, 0.8f, 0.4f}, false);
+        tm_.lampHeadCool = mat({0.9f, 0.93f, 1.0f}, 0.3f);
+        tm_.ground = mat({0.55f, 0.55f, 0.57f}, 0.9f, 0, 0, tAsph);
+    }
+
     cm_.paint = mat(kPaints[0].color, 0.3f, 0.35f, 1.0f);
     for (int k = 0; k < 6; k++) paintMats_[k] = mat(kPaints[k].color, kPaints[k].roughness, kPaints[k].metallic, 1.0f);
     cm_.glass = mat({0.012f, 0.015f, 0.02f}, 0.04f, 0, 1.0f);
@@ -473,19 +507,16 @@ void Game::createContent() {
     cover(tm_.road, 0.35f); cover(tm_.kerb, 0.3f); cover(tm_.asphalt, 0.5f); cover(tm_.armco, 0.3f);
     cover(tm_.trunk, 0.2f); cover(tm_.glass, 0.1f); cover(tm_.steel, 0.4f); cover(tm_.wire, 0.0f);
     cover(tm_.lampHead, 0.0f); cover(tm_.darkMetal, 0.4f);
+    cover(tm_.street, 0.45f); cover(tm_.sidewalk, 0.35f); cover(tm_.ground, 0.4f); cover(tm_.linePaint, 0.3f);
+    for (int id : {tm_.facade0, tm_.facade1, tm_.facade2, tm_.facade3, tm_.storefront, tm_.sign, tm_.billboard, tm_.trafficRed,
+                   tm_.trafficGreen, tm_.trafficAmber, tm_.beacon, tm_.lampHeadCool})
+        cover(id, 0.0f);
     for (int id : {cm_.paint, cm_.glass, cm_.trim, cm_.chrome, cm_.tyre, cm_.rim, cm_.headlight, cm_.taillight, cm_.interior, cm_.dash,
                    cm_.gauge, cm_.needle, cm_.plate})
         cover(id, 0.0f);
     for (int k = 0; k < 6; k++) cover(paintMats_[k], 0.0f);
 
-    track_.build(tm_, world_);
-    for (const MeshData& c : track_.chunks) {
-        int id = g.createMesh(c);
-        if (id >= 0) trackMeshes_.push_back(id);
-        trackTris_ += c.i.size() / 3;
-    }
-    track_.chunks.clear();
-    track_.chunks.shrink_to_fit();
+    loadTrack(trackKind_);
 
     applyCarDef(car_.setup, carId_);
     car_.init();
@@ -656,6 +687,26 @@ void Game::applyPaint() {
     m.albedo = kPaints[paint_].color;
     m.metallic = kPaints[paint_].metallic;
     m.roughness = kPaints[paint_].roughness;
+}
+
+void Game::loadTrack(int kind) {
+    for (int id : trackMeshes_) gfx_->destroyMesh(id);
+    trackMeshes_.clear();
+    trackTris_ = 0;
+    track_.kind = kind;
+    track_.build(tm_, world_);
+    for (const MeshData& c : track_.chunks) {
+        int id = gfx_->createMesh(c);
+        if (id >= 0) trackMeshes_.push_back(id);
+        trackTris_ += c.i.size() / 3;
+    }
+    track_.chunks.clear();
+    track_.chunks.shrink_to_fit();
+    logf("track %s: %zu meshes, %zu triangles, %zu lamps", trackName(kind), trackMeshes_.size(), trackTris_, track_.lamps.size());
+    lapStarted_ = false;
+    lapCount_ = 0;
+    bestLap_ = lastLap_ = 0;
+    autopilot_ = Autopilot{};
 }
 
 void Game::resetCar(float dist) {
@@ -1121,6 +1172,42 @@ void Game::render() {
     fs.shadowExtent = 60.0f;
 
     gfx_->material(tm_.lampHead).emissive = Vec3{14, 12, 8} * sky.lamps;
+    {
+        // City at night: windows, shops and neon light up as the street lamps do.
+        float L = sky.lamps;
+        gfx_->material(tm_.lampHeadCool).emissive = Vec3{12, 13, 15} * L;
+        for (int id : {tm_.facade0, tm_.facade1, tm_.facade2, tm_.facade3}) gfx_->material(id).emissive = Vec3{1.3f, 1.3f, 1.3f} * L;
+        gfx_->material(tm_.storefront).emissive = Vec3{1.35f, 1.35f, 1.35f} * std::max(L, 0.25f);
+        gfx_->material(tm_.sign).emissive = Vec3{3.0f, 3.0f, 3.0f} * std::max(L, 0.35f);
+        gfx_->material(tm_.billboard).emissive = Vec3{1.2f, 1.2f, 1.2f} * std::max(L, 0.3f);
+    }
+    // Speed: radial blur and a wider field of view are set up here for every track.
+    float spd = car_.speed();
+    fs.speedBlur = screen_ == SCREEN_GAME && cam_ != CAM_COCKPIT ? clampf((spd - 25.0f) / 45.0f, 0, 1) * 0.9f : 0.0f;
+    fs.vignette = 0.38f;
+    fs.chromatic = 0.012f;
+    fs.grain = 0.018f;
+    if (track_.kind == TRACK_CITY) {
+        float L = sky.lamps, wet = std::max(rainAmt_, wetness_ * 0.6f);
+        // Light pollution: the sky over a city never gets black.
+        fs.skyHorizon = fs.skyHorizon + Vec3{0.055f, 0.035f, 0.05f} * L;
+        fs.skyZenith = fs.skyZenith + Vec3{0.012f, 0.010f, 0.022f} * L;
+        fs.fogColor = fs.fogColor + Vec3{0.04f, 0.028f, 0.042f} * L;
+        fs.ambientSky = fs.ambientSky + Vec3{0.018f, 0.016f, 0.026f} * L;
+        fs.ambientGround = fs.ambientGround + Vec3{0.03f, 0.02f, 0.012f} * L;
+        fs.fogDensity = std::max(fs.fogDensity, 0.0011f + 0.0012f * wet);
+        fs.heightFog = (0.0025f + 0.004f * wet) * L;
+        fs.heightFogFalloff = 0.06f;
+        fs.lightScatter = 0.0f * (0.012f + 0.03f * wet) * L;
+        fs.bloomStrength = p.night ? 0.06f : 0.04f;
+        // teal shadows, warm highlights
+        fs.gradeShadows = lerp(Vec3{1, 1, 1}, Vec3{0.86f, 0.98f, 1.10f}, L);
+        fs.gradeHighlights = lerp(Vec3{1, 1, 1}, Vec3{1.08f, 1.0f, 0.9f}, L);
+        fs.saturation = 1.12f;
+        fs.contrast = 1.08f;
+        fs.vignette = 0.45f;
+        fs.shadowExtent = 50.0f;
+    }
     gfx_->material(cm_.gauge).emissive = p.night || headlights_ ? Vec3{0.5f, 0.5f, 0.5f} : Vec3{0.06f, 0.06f, 0.06f};
 
     bool braking = car_.brakeApplied > 0.1f;
@@ -1163,17 +1250,22 @@ void Game::render() {
     }
     if (sky.lamps > 0.01f) {
         std::vector<std::pair<float, int>> nearLamps;
-        for (size_t i = 0; i < track_.lamps.size(); i++) nearLamps.push_back({length2(track_.lamps[i].pos - camPos_), (int)i});
+        for (size_t i = 0; i < track_.lamps.size(); i++) {
+            Vec3 d = track_.lamps[i].pos - camPos_;
+            float d2 = length2(d);
+            if (dot(d, camFwd_) < -12.0f) d2 *= 4.0f;  // lamps behind the camera matter less
+            nearLamps.push_back({d2, (int)i});
+        }
         std::sort(nearLamps.begin(), nearLamps.end());
         for (size_t k = 0; k < nearLamps.size() && fs.lights.size() < (size_t)(mobile_ ? 10 : MAX_LIGHTS); k++) {
             const TrackLamp& lamp = track_.lamps[nearLamps[k].second];
             Light l;
             l.pos = lamp.pos;
             l.dir = lamp.dir;
-            l.color = Vec3{9, 7.6f, 5.2f} * sky.lamps;
-            l.range = 30;
-            l.spotCosOuter = 0.25f;
-            l.spotCosInner = 0.7f;
+            l.color = lamp.color * sky.lamps;
+            l.range = lamp.range;
+            l.spotCosOuter = lamp.cosOuter;
+            l.spotCosInner = lamp.cosInner;
             fs.lights.push_back(l);
         }
     }
@@ -1357,6 +1449,7 @@ void Game::loadSettings() {
         else if (k == "weather") weather_ = std::clamp(atoi(v.c_str()), 0, 2);
         else if (k == "day_minutes") dayMinutes_ = clampf((float)atof(v.c_str()), 1.0f, 600.0f);
         else if (k == "car") carId_ = std::clamp(atoi(v.c_str()), 0, CAR_COUNT - 1);
+        else if (k == "track") trackKind_ = std::clamp(atoi(v.c_str()), 0, TRACK_COUNT - 1);
         else if (k == "steer") steerMode_ = atoi(v.c_str()) ? STEER_TILT : STEER_BUTTONS;
         else if (k == "quality") quality_ = std::clamp(atoi(v.c_str()), 0, 2);
         else if (k == "automatic") car_.automatic = atoi(v.c_str()) != 0;
@@ -1367,8 +1460,8 @@ void Game::loadSettings() {
 void Game::saveSettings() {
     FILE* f = fopen("settings.ini", "w");
     if (!f) return;
-    fprintf(f, "name=%s\nip=%s\nport=%d\npaint=%d\nmode=%d\nweather=%d\nday_minutes=%g\nsteer=%d\nquality=%d\nautomatic=%d\ncar=%d\n", nick_.c_str(),
-            ipText_.c_str(), port_, paint_, driveMode_, weather_, dayMinutes_, steerMode_, quality_, car_.automatic ? 1 : 0, carId_);
+    fprintf(f, "name=%s\nip=%s\nport=%d\npaint=%d\nmode=%d\nweather=%d\nday_minutes=%g\nsteer=%d\nquality=%d\nautomatic=%d\ncar=%d\ntrack=%d\n", nick_.c_str(),
+            ipText_.c_str(), port_, paint_, driveMode_, weather_, dayMinutes_, steerMode_, quality_, car_.automatic ? 1 : 0, carId_, trackKind_);
     fclose(f);
 }
 
@@ -1409,6 +1502,18 @@ void Game::handleMenu(const InputState& in) {
     }
     if (menuSel_ == MI_WEATHER && toggle) {
         setWeather((weather_ + (in.pressed[KEY_LEFT] ? 2 : 1)) % 3, false);
+        return;
+    }
+    if (menuSel_ == MI_TRACK && toggle) {
+        trackKind_ = (trackKind_ + 1) % TRACK_COUNT;
+        FrameSettings fs;
+        gfx_->beginFrame(fs);
+        gfx_->drawRect(0, 0, gfx_->uiWidth(), gfx_->uiHeight(), {0.02f, 0.02f, 0.03f, 1});
+        text(40, gfx_->uiHeight() - 80, std::string("Загрузка: ") + trackName(trackKind_) + "…", 1.6f, {1, 1, 1, 1});
+        gfx_->endFrame(true);
+        loadTrack(trackKind_);
+        resetCar(opt_.startDist);
+        saveSettings();
         return;
     }
     std::string* field = menuSel_ == MI_NICK ? &nick_ : (menuSel_ == MI_JOIN ? &ipText_ : nullptr);
@@ -1458,8 +1563,17 @@ void Game::setWeather(int w, bool notify) {
 
 void Game::updateWeather(float dt, bool instant) {
     // Online: everybody follows the host's weather.
-    if (net_.mode() == NetSession::CLIENT && net_.connected() && net_.players[0].active && !net_.players[0].snaps.empty())
-        weather_ = std::clamp((int)net_.players[0].snaps.back().s.weather, 0, 2);
+    if (net_.mode() == NetSession::CLIENT && net_.connected() && net_.players[0].active && !net_.players[0].snaps.empty()) {
+        int w = net_.players[0].snaps.back().s.weather;
+        weather_ = std::clamp(w & 15, 0, 2);
+        int tk = (w >> 4) & 15;
+        if (tk < TRACK_COUNT && tk != track_.kind) {
+            trackKind_ = tk;
+            loadTrack(tk);
+            resetCar(opt_.startDist);
+            pushEvent(std::string("Хост выбрал трассу: ") + trackName(tk));
+        }
+    }
     float rainT = weather_ == WEATHER_RAIN ? 1.0f : 0.0f, snowT = weather_ == WEATHER_SNOW ? 1.0f : 0.0f;
     if (instant) {
         rainAmt_ = wetness_ = rainT;
@@ -1615,7 +1729,7 @@ CarNetState Game::packLocal() const {
     s.points = (int32_t)total_;
     s.hour = hour_;
     s.mode = (uint8_t)driveMode_;
-    s.weather = (uint8_t)weather_;
+    s.weather = (uint8_t)(weather_ | (trackKind_ << 4));  // high bits: which track the host drives
     return s;
 }
 
@@ -1796,6 +1910,7 @@ void Game::drawMenu() {
         std::string("Машина:  « ") + kCars[carId_].name + " »",
         std::string("Режим езды:  ") + (driveMode_ == MODE_DRIFT ? "« ДРИФТ »" : "« ОБЫЧНЫЙ »"),
         std::string("Погода:  « ") + kWeatherNames[weather_] + " »",
+        std::string("Трасса:  « ") + trackName(trackKind_) + " »",
         "Одиночная игра",
         "Создать сервер  (порт " + std::to_string(port_) + ")",
         "Подключиться к:  " + (ipText_.empty() && menuSel_ != MI_JOIN ? std::string("<IP хоста>") : ipText_) + (menuSel_ == MI_JOIN && blink ? "_" : ""),
@@ -1974,7 +2089,7 @@ void Game::updateTouch(float dt) {
                 kbd_.open = true;
                 kbd_.shift = false;
                 kbd_.cyrillic = i == MI_NICK && !nick_.empty() && (unsigned char)nick_[0] >= 0xC0;
-            } else if (i == MI_CAR || i == MI_MODE || i == MI_WEATHER) {
+            } else if (i == MI_CAR || i == MI_MODE || i == MI_WEATHER || i == MI_TRACK) {
                 vin_.pressed[KEY_RIGHT] = true;
             } else {
                 vin_.pressed[KEY_ENTER] = true;

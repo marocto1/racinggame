@@ -21,7 +21,9 @@ set(GAME_SOURCES
     game/main.cpp
     game/vehicle.cpp
     game/track.cpp
+    game/city.cpp
     game/textures.cpp
+    game/city_textures.cpp
     game/car_model.cpp
     game/car_sound.cpp
     game/net_session.cpp

@@ -93,6 +93,26 @@ UV-развёртка, салон), FBX и OBJ; `art/coupe/render_views.py` ре
 Запуск без меню: `--host`, `--join 26.1.2.3`, `--name Ник`, `--port 27015`.
 Если что-то не так, пришлите `drift_log.txt` из папки игры.
 
+## Ночной город и новая графика (v0.7)
+
+Вторая трасса — «Ночной город» (теперь выбирается по умолчанию): кольцо около 3 км по
+улицам выдуманного мегаполиса. 4-полосные улицы с разметкой, тротуарами и бордюрами,
+перекрёстки со светофорами и зебрами, эстакада высотой 8 м с пандусами и опорами, кварталы
+из офисных башен, бетонных и кирпичных домов с горящими окнами, витрины магазинов, неоновые
+и световые вывески (кириллица и латиница), рекламные щиты, крыши с кондиционерами и
+антеннами, силуэты небоскрёбов на горизонте. Около 1700 фонарей и вывесок светят по-настоящему
+(ближайшие 48 источников в кадре). Все названия, вывески и реклама придуманы, чужих ассетов нет.
+
+Трасса меняется в меню («Трасса») или ключом `--track city|circuit`. В онлайне трассу
+выбирает хост. Загородная трасса осталась как была.
+
+Рендер:
+- три каскада теней (атлас 2×2), мягкие тени и на дальних домах;
+- отражения в экранном пространстве (SSR): мокрый асфальт отражает неон, фары и окна;
+- HDR, двухуровневый bloom, ACES, цветокоррекция ночи (холодные тени, тёплые огни);
+- высотный туман и смог над городом, подсветка неба от города;
+- размытие на скорости, лёгкая хроматическая аберрация, виньетка, зерно.
+
 ## Версия для Android (v0.5)
 
 Тот же движок и та же игра, другой «низ»: окно и ввод через NativeActivity,
@@ -136,17 +156,19 @@ Windows, Visual Studio 2022 (или Build Tools) + CMake:
 Тесты сети (два клиента и сервер на loopback):
 
     g++ -O2 -std=c++17 -o net_test tests/net_test.cpp game/net_session.cpp engine/net/socket.cpp \
-        game/track.cpp game/vehicle.cpp engine/physics/collision.cpp engine/render/mesh.cpp
+        game/track.cpp game/city.cpp game/city_textures.cpp game/vehicle.cpp \
+        engine/physics/collision.cpp engine/render/mesh.cpp
     ./net_test
 
 Тесты физики (нативно, без окна):
 
-    g++ -O2 -std=c++17 -o sim_test tests/sim_test.cpp game/track.cpp game/vehicle.cpp \
-        game/car_model.cpp engine/physics/collision.cpp engine/render/mesh.cpp
+    g++ -O2 -std=c++17 -o sim_test tests/sim_test.cpp game/track.cpp game/city.cpp \
+        game/city_textures.cpp game/vehicle.cpp game/car_model.cpp \
+        engine/physics/collision.cpp engine/render/mesh.cpp
     ./sim_test
 
 Параметры командной строки для отладки: `--size W H`, `--msaa N`, `--cam 0..3`,
-`--tod 0..2`, `--demo` (автопилот), `--nosound`, `--shot file.bmp --frames N`
+`--tod 0..2`, `--track city|circuit`, `--weather 0..2`, `--demo` (автопилот), `--nosound`, `--shot file.bmp --frames N`
 (снять кадр и выйти), `--debug 1` (карта теней).
 
 ## Устройство
@@ -169,6 +191,8 @@ Windows, Visual Studio 2022 (или Build Tools) + CMake:
       car_model.*              процедурная модель купе 80-х, салон с правым рулём, приборы
       car_sound.*              синтез звука мотора, визга шин, ветра, ударов
       textures.*               процедурные текстуры
+      city.cpp                 ночной город: улицы, перекрёстки, эстакада, кварталы, вывески, фонари
+      city_textures.cpp        фасады, витрины, разметка, атлас вывесок и рекламы (всё генерируется кодом)
       autopilot.h              водитель по сплайну (тесты, демо, основа для ИИ)
       net_session.*            онлайн: сервер/клиент, ретрансляция, пинг, интерполяция
       main.cpp                 игра: камеры, управление, HUD, дым, круги, очки дрифта
