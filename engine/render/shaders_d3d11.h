@@ -3,16 +3,16 @@
 // All lighting is in linear HDR; the tonemap pass writes gamma-corrected output.
 
 static const char* kShaderSource = R"HLSL(
-#define MAX_LIGHTS 24
+#define MAX_LIGHTS 48
 struct LightData { float4 posRange; float4 colorOuter; float4 dirInner; };
 
 cbuffer Frame : register(b0) {
     row_major float4x4 viewProj;
-    row_major float4x4 shadowViewProj;
+    row_major float4x4 shadowVP[3];
     float4 camPos;      // w = time
     float4 sunDir;      // w = exposure
     float4 sunColor;    // w = fog density
-    float4 ambSky;      // w = shadow texel size
+    float4 ambSky;
     float4 ambGround;   // w = shadow enabled
     float4 skyZenith;   // w = cloud cover
     float4 skyHorizon;  // w = star brightness
@@ -23,6 +23,11 @@ cbuffer Frame : register(b0) {
     float4 screen;      // xy = size, zw = 1/size
     float4 debug;       // x = debug view (1 = shadow factor)
     float4 weather;     // x = wetness, y = snow cover, z = precipitation (1 rain, 2 snow), w = intensity
+    float4 cascade;     // xyz = world texel size per cascade, w = 1 / atlas size
+    float4 grade0;      // rgb = shadow tint, a = saturation
+    float4 grade1;      // rgb = highlight tint, a = contrast
+    float4 post0;       // x = vignette, y = chromatic aberration, z = grain, w = speed blur
+    float4 post1;       // x = SSR strength, y = light scattering, z = height fog density, w = height fog falloff
     LightData lights[MAX_LIGHTS];
 };
 
@@ -80,15 +85,67 @@ float3 skyColor(float3 d, bool detail) {
     return col;
 }
 
-float3 applyFog(float3 col, float3 wp) {
+// Exponential distance fog plus an analytic height-fog layer that hugs the ground.
+float fogAmount(float3 wp, out float3 dir) {
     float3 v = wp - camPos.xyz;
     float dist = length(v);
-    float3 dir = v / max(dist, 1e-3);
-    float f = 1.0 - exp(-dist * sunColor.w);
+    dir = v / max(dist, 1e-3);
+    float k = post1.w;
+    float hf = 0.0;
+    if (post1.z > 0.0) {
+        float dy = v.y;
+        float e0 = exp(-k * max(camPos.y, 0.0));
+        float lineK = abs(dy) > 0.01 ? (1.0 - exp(-k * dy)) / (k * dy) : 1.0;
+        hf = post1.z * e0 * lineK * dist;
+    }
+    return 1.0 - exp(-dist * sunColor.w - hf);
+}
+float3 applyFog(float3 col, float3 wp) {
+    float3 dir;
+    float f = fogAmount(wp, dir);
     float sd = pow(saturate(dot(dir, -sunDir.xyz)), 8.0);
     float3 fc = fogColor.rgb + sunColor.rgb * 0.025 * sd;
     return lerp(col, fc, f);
 }
+// Light scattered toward the eye by haze and rain along the view ray (0..tmax).
+float3 lightScatter(float3 ro, float3 rd, float tmax) {
+    float3 acc = 0;
+    if (post1.y <= 0.0) return acc;
+    int count = (int)camFwd.w;
+    for (int k = 0; k < count; k++) {
+        float3 oc = lights[k].posRange.xyz - ro;
+        float r = lights[k].posRange.w;
+        float tc = dot(oc, rd);
+        float h2 = max(dot(oc, oc) - tc * tc, 0.09);
+        if (h2 > r * r) continue;
+        float h = sqrt(h2);
+        float I = (atan((tmax - tc) / h) - atan(-tc / h)) / h;
+        float fade = 1.0 - h / r;
+        float outer = lights[k].colorOuter.w;
+        if (outer > -1.5) {
+            float3 q = ro + rd * clamp(tc, 0.0, tmax) - lights[k].posRange.xyz;
+            float cone = smoothstep(outer, lights[k].dirInner.w, dot(normalize(q), lights[k].dirInner.xyz));
+            fade *= 0.12 + 0.88 * cone;
+        }
+        acc += lights[k].colorOuter.rgb * (I * fade * fade);
+    }
+    return acc * post1.y;
+}
+float2 octWrap(float2 v) { return (1.0 - abs(v.yx)) * float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0); }
+float2 octEncode(float3 n) {
+    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    float2 e = n.z >= 0.0 ? n.xy : octWrap(n.xy);
+    return e * 0.5 + 0.5;
+}
+float3 octDecode(float2 e) {
+    e = e * 2.0 - 1.0;
+    float3 n = float3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    float t = saturate(-n.z);
+    n.x += n.x >= 0.0 ? -t : t;
+    n.y += n.y >= 0.0 ? -t : t;
+    return normalize(n);
+}
+struct MRTOut { float4 color : SV_Target0; float4 gbuf : SV_Target1; };
 
 // ------------------------------------------------------------------ mesh
 struct VSIn  { float3 p : POSITION; float3 n : NORMAL; float2 uv : TEXCOORD0; float4 c : COLOR0; };
@@ -111,26 +168,36 @@ VSOut VSMain(VSIn i) {
     return o;
 }
 
+cbuffer Cascade : register(b3) { int4 cascadeIndex; };
 float4 VSShadow(VSIn i) : SV_POSITION {
     float4 wp = mul(float4(i.p, 1.0), world);
-    return mul(wp, shadowViewProj);
+    return mul(wp, shadowVP[cascadeIndex.x]);
 }
 
+// Three cascades packed in a 2x2 atlas; the first one that contains the point wins.
 float shadowFactor(float3 wp, float3 n, float ndl) {
     if (ambGround.w < 0.5) return 1.0;
-    float texel = ambSky.w;
-    float3 offs = n * (0.04 + 0.12 * (1.0 - ndl));
-    float4 sp = mul(float4(wp + offs, 1.0), shadowViewProj);
-    float2 uv = float2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5);
-    float z = sp.z - 0.0004;
-    if (any(uv < 0.0) || any(uv > 1.0) || z > 1.0) return 1.0;
-    float s = 0.0;
-    [unroll] for (int y = -1; y <= 1; y++)
-        [unroll] for (int x = -1; x <= 1; x++)
-            s += texShadow.SampleCmpLevelZero(smpShadow, uv + float2(x, y) * texel * 1.2, z);
-    s /= 9.0;
-    float2 edge = saturate((abs(uv - 0.5) - 0.42) / 0.08);
-    return lerp(s, 1.0, max(edge.x, edge.y));
+    [loop] for (int c = 0; c < 3; c++) {
+        float wt = cascade[c];
+        float3 offs = n * wt * (1.2 + 2.2 * (1.0 - ndl));
+        float4 sp = mul(float4(wp + offs, 1.0), shadowVP[c]);
+        float2 uv = float2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5);
+        if (any(uv < 0.015) || any(uv > 0.985) || sp.z > 1.0 || sp.z < 0.0) continue;
+        float2 auv = uv * 0.5 + float2(c % 2, c / 2) * 0.5;
+        float z = sp.z - 0.00025 * (c + 1);
+        float t = cascade.w;
+        float s = 0.0;
+        [unroll] for (int y = -1; y <= 1; y++)
+            [unroll] for (int x = -1; x <= 1; x++)
+                s += texShadow.SampleCmpLevelZero(smpShadow, auv + float2(x, y) * t * 1.25, z);
+        s /= 9.0;
+        if (c == 2) {
+            float2 edge = saturate((abs(uv - 0.5) - 0.40) / 0.085);
+            s = lerp(s, 1.0, max(edge.x, edge.y));
+        }
+        return s;
+    }
+    return 1.0;
 }
 
 float D_GGX(float ndh, float a) {
@@ -154,7 +221,25 @@ float3 shadeLight(float3 L, float3 radiance, float3 N, float3 V, float3 diff, fl
     return (diff * (1.0 - F) + spec) * radiance * ndl;
 }
 
-float4 PSMain(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
+// Expanding rain-drop rings in puddles: returns a normal offset in xz.
+float2 ripples(float2 p, float t) {
+    float2 acc = 0;
+    [unroll] for (int k = 0; k < 2; k++) {
+        float2 q = p * (1.6 + k * 0.9) + k * 7.3;
+        float2 cell = floor(q), f = frac(q) - 0.5;
+        float h = hash12(cell + k * 13.1);
+        float2 o = float2(hash12(cell + 3.7), hash12(cell + 9.2)) - 0.5;
+        float2 d = f - o * 0.6;
+        float r = length(d);
+        float ph = frac(t * 0.9 + h);
+        float ring = sin((r - ph * 0.55) * 60.0) * saturate(1.0 - abs(r - ph * 0.55) * 14.0) * (1.0 - ph);
+        acc += d / max(r, 1e-3) * ring;
+    }
+    return acc;
+}
+
+MRTOut PSMain(VSOut i, bool front : SV_IsFrontFace) {
+    MRTOut o;
     float3 base = albedo.rgb * tint.rgb * i.c.rgb;
     float3 texc = float3(1, 1, 1);
     if (params.z > 0.5) { texc = texAlbedo.Sample(smpWrap, i.uv * params.y).rgb; base *= texc; }
@@ -178,6 +263,10 @@ float4 PSMain(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
     base *= lerp(1.0, 0.6, wet * (1.0 - metal) * (0.4 + 0.6 * up));
     rough = lerp(rough, lerp(0.2, 0.03, puddle), wet * saturate(0.35 + up));
     float wetRefl = wet * (0.35 + 0.65 * puddle) * up;
+    if (weather.z > 0.5 && weather.z < 1.5 && puddle * wet > 0.05) {
+        float2 rp = ripples(i.wp.xz, camPos.w) * (0.12 * weather.w * puddle * wet);
+        N = normalize(N + float3(rp.x, 0.0, rp.y));
+    }
 
     float a = rough * rough;
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), base, metal);
@@ -228,8 +317,14 @@ float4 PSMain(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
     }
     col += em;
     col = applyFog(col, i.wp);
-    if (debug.x > 0.5) return float4(sh, sh * 0.5 + 0.5 * ndl, ndl, 1.0);
-    return float4(col, 1.0);
+    float dist = length(i.wp - camPos.xyz);
+    col += lightScatter(camPos.xyz, -V, dist);
+    float viewZ = dot(i.wp - camPos.xyz, camFwd.xyz);
+    float Fl = dot(Fe, float3(0.333, 0.333, 0.333));
+    float ssrW = post1.x * saturate(reflAmount) * Fl * (1.0 - rough) * (1.0 - rough) * ao;
+    o.gbuf = float4(octEncode(N), saturate(ssrW * 2.0), rough);
+    o.color = debug.x > 0.5 ? float4(sh, sh * 0.5 + 0.5 * ndl, ndl, viewZ) : float4(col, viewZ);
+    return o;
 }
 
 // ------------------------------------------------------------------ sky pass
@@ -241,14 +336,18 @@ SkyOut VSSky(uint id : SV_VertexID) {
     o.dir = camFwd.xyz + p.x * camRight.xyz + p.y * camUp.xyz;
     return o;
 }
-float4 PSSky(SkyOut i) : SV_Target {
+MRTOut PSSky(SkyOut i) {
     float3 d = normalize(i.dir);
     float3 col = skyColor(d, true);
     float sd = dot(d, -sunDir.xyz);
     col += sunColor.rgb * smoothstep(0.9993, 0.9997, sd) * 2.5;
     // Haze toward the horizon matches the fog on distant geometry.
     col = lerp(col, fogColor.rgb, saturate(1.0 - abs(d.y) * 9.0) * saturate(sunColor.w * 600.0));
-    return float4(col, 1.0);
+    col += lightScatter(camPos.xyz, d, 400.0);
+    MRTOut o;
+    o.color = float4(col, 30000.0);
+    o.gbuf = float4(0.5, 0.5, 0.0, 1.0);
+    return o;
 }
 
 // ------------------------------------------------------------------ particles
@@ -341,15 +440,22 @@ FSOut VSFull(uint id : SV_VertexID) {
 cbuffer Post : register(b2) { float4 postParams; };  // zw = source texel size
 Texture2D texPost0 : register(t0);
 Texture2D texPost1 : register(t1);
+Texture2D texPost2 : register(t2);
 
 float4 PSBright(FSOut i) : SV_Target {
     float2 t = postParams.zw;  // source texel size
     float3 c = texPost0.Sample(smpClamp, i.uv + t * float2(-1, -1)).rgb + texPost0.Sample(smpClamp, i.uv + t * float2(1, -1)).rgb +
                texPost0.Sample(smpClamp, i.uv + t * float2(-1, 1)).rgb + texPost0.Sample(smpClamp, i.uv + t * float2(1, 1)).rgb;
-    c *= 0.25 * sunDir.w;
+    c = min(c * 0.25 * sunDir.w, 60.0);
     float l = max(c.r, max(c.g, c.b));
-    float k = saturate((l - 0.8) / 1.2);
+    float k = saturate((l - 0.7) / 1.3);
     return float4(c * k * k, 1.0);
+}
+float4 PSDown(FSOut i) : SV_Target {
+    float2 t = postParams.zw;
+    float3 c = texPost0.Sample(smpClamp, i.uv + t * float2(-1, -1)).rgb + texPost0.Sample(smpClamp, i.uv + t * float2(1, -1)).rgb +
+               texPost0.Sample(smpClamp, i.uv + t * float2(-1, 1)).rgb + texPost0.Sample(smpClamp, i.uv + t * float2(1, 1)).rgb;
+    return float4(c * 0.25, 1.0);
 }
 float4 blur(float2 uv, float2 dir) {
     const float w[5] = {0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216};
@@ -362,23 +468,102 @@ float4 blur(float2 uv, float2 dir) {
 }
 float4 PSBlurH(FSOut i) : SV_Target { return blur(i.uv, float2(postParams.z * 1.5, 0)); }
 float4 PSBlurV(FSOut i) : SV_Target { return blur(i.uv, float2(0, postParams.w * 1.5)); }
+// reflections are smeared mostly along the screen's vertical, like on a wet road
+float4 PSBlurRH(FSOut i) : SV_Target { return blur(i.uv, float2(postParams.z * 0.9, 0)); }
+float4 PSBlurRV(FSOut i) : SV_Target { return blur(i.uv, float2(0, postParams.w * 3.3)); }
+
+float2 toUV(float4 c) { return c.xy / c.w * float2(0.5, -0.5) + 0.5; }
+// Screen-space reflections at half resolution against the linear depth in the HDR alpha.
+float4 PSSSR(FSOut i) : SV_Target {
+    float4 g = texPost1.SampleLevel(smpClamp, i.uv, 0);
+    float w = g.b;
+    float z = texPost0.SampleLevel(smpClamp, i.uv, 0).a;
+    if (w < 0.01 || z > 2000.0) return 0;
+    float2 ndc = float2(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);
+    float3 ray = camFwd.xyz + ndc.x * camRight.xyz + ndc.y * camUp.xyz;
+    float3 P = camPos.xyz + ray * z;
+    float3 N = octDecode(g.rg);
+    float3 V = normalize(P - camPos.xyz);
+    float3 R = reflect(V, N);
+    float jit = hash12(i.pos.xy + frac(camPos.w * 7.0) * 113.0);
+    P += N * (0.03 + z * 0.002);
+    float t = 0.25 + jit * 0.5, prevT = 0.0;
+    bool hit = false;
+    float2 huv = 0;
+    [loop] for (int k = 0; k < 30; k++) {
+        float3 Q = P + R * t;
+        float4 c = mul(float4(Q, 1.0), viewProj);
+        if (c.w < 0.05) break;
+        float2 uv = toUV(c);
+        if (any(uv < 0.0) || any(uv > 1.0)) break;
+        float sz = texPost0.SampleLevel(smpClamp, uv, 0).a;
+        float qz = dot(Q - camPos.xyz, camFwd.xyz);
+        float d = qz - sz;
+        if (d > 0.0 && d < max(0.35, (t - prevT) * 1.6)) {
+            float lo = prevT, hi = t;
+            [unroll] for (int b = 0; b < 5; b++) {
+                float m = (lo + hi) * 0.5;
+                float3 Qm = P + R * m;
+                float2 um = toUV(mul(float4(Qm, 1.0), viewProj));
+                if (dot(Qm - camPos.xyz, camFwd.xyz) > texPost0.SampleLevel(smpClamp, um, 0).a) hi = m; else lo = m;
+            }
+            huv = toUV(mul(float4(P + R * hi, 1.0), viewProj));
+            t = hi;
+            hit = true;
+            break;
+        }
+        prevT = t;
+        t = t * 1.16 + 0.2;
+        if (t > 150.0) break;
+    }
+    if (!hit) return 0;
+    float3 col = min(texPost0.SampleLevel(smpClamp, huv, 0).rgb, 30.0);
+    float2 e = smoothstep(0.0, 0.1, huv) * smoothstep(0.0, 0.1, 1.0 - huv);
+    float fade = e.x * e.y * (1.0 - smoothstep(70.0, 150.0, t));
+    float dayDamp = saturate(1.15 - dot(skyHorizon.rgb, float3(0.33, 0.33, 0.33)) * 0.9);
+    return float4(col * (w * fade * dayDamp), 1.0);
+}
+float4 PSCombine(FSOut i) : SV_Target {
+    float4 h = texPost0.Sample(smpClamp, i.uv);
+    return float4(h.rgb + texPost1.Sample(smpClamp, i.uv).rgb, h.a);
+}
 
 float3 aces(float3 x) {
     const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
     return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
 }
 float4 PSTonemap(FSOut i) : SV_Target {
-    float3 hdr = texPost0.Sample(smpClamp, i.uv).rgb;
-    float3 bloom = texPost1.Sample(smpClamp, i.uv).rgb;
+    float2 uv = i.uv;
+    float2 dc = uv - 0.5;
+    float r2 = dot(dc, dc);
+    float ca = post0.y * r2;
+    float3 hdr;
+    if (post0.w > 0.001) {  // speed blur toward the centre, plus lens fringing at the edges
+        hdr = 0;
+        float j = hash12(i.pos.xy) * 0.9;
+        [unroll] for (int k = 0; k < 8; k++) {
+            float2 o = dc * (post0.w * 0.06 * (k + j) / 8.0) * smoothstep(0.02, 0.18, r2);
+            float2 u = uv - o;
+            hdr += float3(texPost0.Sample(smpClamp, u + dc * ca).r, texPost0.Sample(smpClamp, u).g, texPost0.Sample(smpClamp, u - dc * ca).b);
+        }
+        hdr /= 8.0;
+    } else {
+        hdr = float3(texPost0.Sample(smpClamp, uv + dc * ca).r, texPost0.Sample(smpClamp, uv).g, texPost0.Sample(smpClamp, uv - dc * ca).b);
+    }
+    float3 bloom = texPost1.Sample(smpClamp, uv).rgb * 0.6 + texPost2.Sample(smpClamp, uv).rgb * 0.9;
     float3 c = (hdr + bloom * fogColor.w * 8.0) * sunDir.w;
     c = aces(c);
-    float l = dot(c, float3(0.2126, 0.7152, 0.0722));
-    c = lerp(float3(l, l, l), c, 1.06);
-    float2 v = i.uv - 0.5;
-    c *= 1.0 - dot(v, v) * 0.45;
     c = pow(saturate(c), 1.0 / 2.2);
-    float dither = (hash12(i.pos.xy) - 0.5) / 255.0;
-    return float4(c + dither, 1.0);
+    float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+    c = c * lerp(grade0.rgb, grade1.rgb, smoothstep(0.05, 0.75, l));
+    c = (c - 0.5) * grade1.a + 0.5;
+    l = dot(c, float3(0.2126, 0.7152, 0.0722));
+    c = lerp(float3(l, l, l), c, grade0.a);
+    c *= 1.0 - r2 * post0.x;
+    float n = hash12(i.pos.xy + frac(camPos.w * 13.7) * 91.0) - 0.5;
+    c += n * post0.z * (1.0 - l * 0.6);
+    float dither = (hash12(i.pos.xy * 1.37) - 0.5) / 255.0;
+    return float4(saturate(c) + dither, 1.0);
 }
 
 // ------------------------------------------------------------------ UI

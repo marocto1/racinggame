@@ -1,6 +1,7 @@
 // Direct3D 11 backend.
-// Pipeline per frame: sun shadow map -> HDR opaque pass (MSAA) -> sky ->
-// particles -> resolve -> bloom (1/4 res) -> ACES tonemap -> UI -> present.
+// Pipeline per frame: cascaded sun shadows (2x2 atlas) -> HDR opaque pass + normal /
+// roughness target (MSAA) -> sky -> particles -> resolve -> screen-space reflections
+// (1/2 res) -> bloom (1/4 and 1/16 res) -> ACES tonemap + grading -> UI -> present.
 #include "renderer.h"
 
 #include <windows.h>
@@ -31,13 +32,16 @@ template <class T> struct Com {
 
 struct LightGPU { float posRange[4], colorOuter[4], dirInner[4]; };
 
+const int CASCADES = 3;
+
 struct FrameCB {
     float viewProj[16];
-    float shadowViewProj[16];
+    float shadowVP[CASCADES][16];
     float camPos[4], sunDir[4], sunColor[4], ambSky[4], ambGround[4], skyZenith[4], skyHorizon[4], fogColor[4];
     float camRight[4], camUp[4], camFwd[4], screen[4];
     float debug[4];
     float weather[4];
+    float cascade[4], grade0[4], grade1[4], post0[4], post1[4];
     LightGPU lights[MAX_LIGHTS];
 };
 
@@ -49,7 +53,7 @@ struct ObjectCB {
 struct ParticleVertex { float p[3]; float uv[2]; float c[4]; };
 struct UIVertex { float p[2]; float uv[2]; float c[4]; };
 
-const int SHADOW_SIZE = 2048;
+const int SHADOW_SIZE = 2048;  // per cascade; the atlas is twice that each way
 const int MAX_PARTICLES = 6000;
 const int MAX_UI_QUADS = 12000;
 
@@ -178,6 +182,19 @@ public:
         return (int)meshes_.size() - 1;
     }
 
+    void destroyMesh(int id) override {
+        if (id < 0 || id >= (int)meshes_.size()) return;
+        GpuMesh& m = meshes_[id];
+        if (m.vb) m.vb->Release();
+        if (m.ib) m.ib->Release();
+        m = GpuMesh();
+    }
+
+    void setEffects(bool ssr, bool cascades) override {
+        ssrEnabled_ = ssr;
+        cascadesEnabled_ = cascades;
+    }
+
     void beginFrame(const FrameSettings& fs) override {
         fs_ = fs;
         draws_.clear();
@@ -186,7 +203,7 @@ public:
     }
 
     void drawMesh(int mesh, const Mat4& world, const DrawParams& p) override {
-        if (mesh < 0 || mesh >= (int)meshes_.size()) return;
+        if (mesh < 0 || mesh >= (int)meshes_.size() || !meshes_[mesh].vb) return;
         draws_.push_back({mesh, world, p});
     }
 
@@ -294,7 +311,9 @@ private:
             !vs("VSSky", vsSky_) || !ps("PSSky", psSky_) || !vs("VSParticle", vsParticle_, &partBlob) ||
             !ps("PSParticle", psParticle_) || !vs("VSFull", vsFull_) || !ps("PSBright", psBright_) ||
             !ps("PSBlurH", psBlurH_) || !ps("PSBlurV", psBlurV_) || !ps("PSTonemap", psTonemap_) ||
-            !vs("VSUI", vsUI_, &uiBlob) || !ps("PSUI", psUI_) || !vs("VSPrecip", vsPrecip_) || !ps("PSPrecip", psPrecip_))
+            !vs("VSUI", vsUI_, &uiBlob) || !ps("PSUI", psUI_) || !vs("VSPrecip", vsPrecip_) || !ps("PSPrecip", psPrecip_) ||
+            !ps("PSDown", psDown_) || !ps("PSBlurRH", psBlurRH_) || !ps("PSBlurRV", psBlurRV_) || !ps("PSSSR", psSSR_) ||
+            !ps("PSCombine", psCombine_))
             return false;
         D3D11_INPUT_ELEMENT_DESC meshIL[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
@@ -357,6 +376,10 @@ private:
         bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
         bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
         dev_->CreateBlendState(&bd, bsAlpha_.put());
+        // Transparent effects keep the linear depth stored in the HDR target's alpha.
+        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+        dev_->CreateBlendState(&bd, bsKeepAlpha_.put());
 
         D3D11_SAMPLER_DESC s = {};
         s.Filter = D3D11_FILTER_ANISOTROPIC;
@@ -386,6 +409,7 @@ private:
         cb(sizeof(FrameCB), cbFrame_);
         cb(sizeof(ObjectCB), cbObject_);
         cb(16, cbPost_);
+        cb(16, cbCascade_);
 
         D3D11_BUFFER_DESC bd = {};
         bd.Usage = D3D11_USAGE_DYNAMIC;
@@ -426,7 +450,7 @@ private:
 
     void createShadowMap() {
         D3D11_TEXTURE2D_DESC td = {};
-        td.Width = td.Height = SHADOW_SIZE;
+        td.Width = td.Height = SHADOW_SIZE * 2;
         td.MipLevels = 1; td.ArraySize = 1;
         td.Format = DXGI_FORMAT_R32_TYPELESS;
         td.SampleDesc.Count = 1;
@@ -465,16 +489,28 @@ private:
         if (FAILED(dev_->CreateRenderTargetView(back.get(), nullptr, backRTV_.put()))) return false;
 
         const DXGI_FORMAT HDR = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        const DXGI_FORMAT GB = DXGI_FORMAT_R8G8B8A8_UNORM;
         if (msaa_ > 1) {
             if (!makeRT(w, h, HDR, msaa_, hdrMSTex_, hdrMSRTV_, nullptr)) return fail("HDR MSAA target", E_FAIL);
+            if (!makeRT(w, h, GB, msaa_, gbufMSTex_, gbufMSRTV_, nullptr)) return fail("normal MSAA target", E_FAIL);
         } else {
             hdrMSTex_.reset();
             hdrMSRTV_.reset();
+            gbufMSTex_.reset();
+            gbufMSRTV_.reset();
         }
         if (!makeRT(w, h, HDR, 1, hdrTex_, hdrRTV_, &hdrSRV_)) return fail("HDR target", E_FAIL);
+        if (!makeRT(w, h, GB, 1, gbufTex_, gbufRTV_, &gbufSRV_)) return fail("normal target", E_FAIL);
+        if (!makeRT(w, h, HDR, 1, sceneBTex_, sceneBRTV_, &sceneBSRV_)) return false;
         bw_ = (w + 3) / 4; bh_ = (h + 3) / 4;
         if (!makeRT(bw_, bh_, HDR, 1, bloomTexA_, bloomRTVA_, &bloomSRVA_)) return false;
         if (!makeRT(bw_, bh_, HDR, 1, bloomTexB_, bloomRTVB_, &bloomSRVB_)) return false;
+        cw_ = (bw_ + 3) / 4; ch_ = (bh_ + 3) / 4;
+        if (!makeRT(cw_, ch_, HDR, 1, bloomTexC_, bloomRTVC_, &bloomSRVC_)) return false;
+        if (!makeRT(cw_, ch_, HDR, 1, bloomTexD_, bloomRTVD_, &bloomSRVD_)) return false;
+        hw_ = (w + 1) / 2; hh_ = (h + 1) / 2;
+        if (!makeRT(hw_, hh_, HDR, 1, ssrTexA_, ssrRTVA_, &ssrSRVA_)) return false;
+        if (!makeRT(hw_, hh_, HDR, 1, ssrTexB_, ssrRTVB_, &ssrSRVB_)) return false;
 
         D3D11_TEXTURE2D_DESC td = {};
         td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
@@ -504,28 +540,41 @@ private:
         viewProj_ = mul(view_, proj_);
         extractPlanes(viewProj_, frustum_);
 
-        // Shadow box around the focus point, snapped to texels to avoid shimmer.
+        // Three shadow boxes (near one around the car, then 3x and 10x wider ahead of
+        // the camera), each snapped to its texels to avoid shimmer.
         Vec3 L = normalize(f.sunDir);
         Vec3 up = std::fabs(L.y) > 0.99f ? Vec3{0, 0, 1} : Vec3{0, 1, 0};
-        float ext = f.shadowExtent;
         Mat4 lv = lookAtLH({0, 0, 0}, L, up);
-        Vec3 fc = transformPoint(lv, f.shadowFocus);
-        float texel = (ext * 2) / SHADOW_SIZE;
-        fc.x = std::floor(fc.x / texel) * texel;
-        fc.y = std::floor(fc.y / texel) * texel;
-        Mat4 back = translation({-fc.x, -fc.y, -fc.z + 400.0f});
-        Mat4 sproj = orthoLH(ext * 2, ext * 2, 1.0f, 900.0f);
-        shadowViewProj_ = mul(mul(lv, back), sproj);
-        extractPlanes(shadowViewProj_, shadowFrustum_);
+        Vec3 fwdH = Vec3{f.camFwd.x, 0, f.camFwd.z};
+        fwdH = length(fwdH) > 1e-3f ? normalize(fwdH) : Vec3{0, 0, 1};
+        const float scale[CASCADES] = {1.0f, 3.2f, 10.0f};
+        for (int c = 0; c < CASCADES; c++) {
+            float ext = f.shadowExtent * scale[c];
+            Vec3 focus = c == 0 ? f.shadowFocus : f.camPos + fwdH * (ext * 0.55f);
+            Vec3 fc = transformPoint(lv, focus);
+            float texel = (ext * 2) / SHADOW_SIZE;
+            fc.x = std::floor(fc.x / texel) * texel;
+            fc.y = std::floor(fc.y / texel) * texel;
+            float depth = std::max(900.0f, ext * 4.0f);
+            Mat4 back = translation({-fc.x, -fc.y, -fc.z + depth * 0.45f});
+            Mat4 sproj = orthoLH(ext * 2, ext * 2, 1.0f, depth);
+            shadowVP_[c] = mul(mul(lv, back), sproj);
+            extractPlanes(shadowVP_[c], shadowFrustum_[c]);
+            cascadeTexel_[c] = texel;
+        }
+        numCascades_ = cascadesEnabled_ ? CASCADES : 1;
+        if (!cascadesEnabled_)
+            for (int c = 1; c < CASCADES; c++) { shadowVP_[c] = shadowVP_[0]; cascadeTexel_[c] = cascadeTexel_[0]; }
         shadowsOn_ = L.y < -0.02f;
+        ssrOn_ = ssrEnabled_ && f.ssr > 0.001f;
 
         FrameCB cb = {};
         memcpy(cb.viewProj, viewProj_.m, 64);
-        memcpy(cb.shadowViewProj, shadowViewProj_.m, 64);
+        for (int c = 0; c < CASCADES; c++) memcpy(cb.shadowVP[c], shadowVP_[c].m, 64);
         set4(cb.camPos, f.camPos, f.time);
         set4(cb.sunDir, L, f.exposure);
         set4(cb.sunColor, f.sunColor, f.fogDensity);
-        set4(cb.ambSky, f.ambientSky, 1.0f / SHADOW_SIZE);
+        set4(cb.ambSky, f.ambientSky, 0.0f);
         set4(cb.ambGround, f.ambientGround, shadowsOn_ ? 1.0f : 0.0f);
         set4(cb.skyZenith, f.skyZenith, f.cloudCover);
         set4(cb.skyHorizon, f.skyHorizon, f.starBrightness);
@@ -542,6 +591,13 @@ private:
         cb.debug[0] = (float)f.debugView;
         cb.weather[0] = f.wetness; cb.weather[1] = f.snow; cb.weather[2] = (float)f.precipitation; cb.weather[3] = f.precipIntensity;
         cb.screen[0] = (float)w_; cb.screen[1] = (float)h_; cb.screen[2] = 1.0f / w_; cb.screen[3] = 1.0f / h_;
+        cb.cascade[0] = cascadeTexel_[0]; cb.cascade[1] = cascadeTexel_[1]; cb.cascade[2] = cascadeTexel_[2];
+        cb.cascade[3] = 1.0f / (SHADOW_SIZE * 2);
+        set4(cb.grade0, f.gradeShadows, f.saturation);
+        set4(cb.grade1, f.gradeHighlights, f.contrast);
+        cb.post0[0] = f.vignette; cb.post0[1] = f.chromatic; cb.post0[2] = f.grain; cb.post0[3] = f.speedBlur;
+        cb.post1[0] = ssrOn_ ? f.ssr : 0.0f; cb.post1[1] = f.lightScatter;
+        cb.post1[2] = f.heightFog; cb.post1[3] = std::max(f.heightFogFalloff, 0.001f);
         for (int k = 0; k < n; k++) {
             const Light& l = f.lights[k];
             set4(cb.lights[k].posRange, l.pos, l.range);
@@ -552,9 +608,9 @@ private:
         camRight_ = right;
         camUp_ = cup;
 
-        ID3D11Buffer* cbs[3] = {cbFrame_.get(), cbObject_.get(), cbPost_.get()};
-        ctx_->VSSetConstantBuffers(0, 3, cbs);
-        ctx_->PSSetConstantBuffers(0, 3, cbs);
+        ID3D11Buffer* cbs[4] = {cbFrame_.get(), cbObject_.get(), cbPost_.get(), cbCascade_.get()};
+        ctx_->VSSetConstantBuffers(0, 4, cbs);
+        ctx_->PSSetConstantBuffers(0, 4, cbs);
         ID3D11SamplerState* ss[3] = {smpWrap_.get(), smpShadow_.get(), smpClamp_.get()};
         ctx_->PSSetSamplers(0, 3, ss);
     }
@@ -596,41 +652,48 @@ private:
     }
 
     void renderShadows() {
-        ID3D11ShaderResourceView* nulls[2] = {nullptr, nullptr};
-        ctx_->PSSetShaderResources(0, 2, nulls);
+        ID3D11ShaderResourceView* nulls[3] = {nullptr, nullptr, nullptr};
+        ctx_->PSSetShaderResources(0, 3, nulls);
         ctx_->OMSetRenderTargets(0, nullptr, shadowDSV_.get());
         ctx_->ClearDepthStencilView(shadowDSV_.get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
         if (!shadowsOn_) return;
-        D3D11_VIEWPORT vp = {0, 0, (float)SHADOW_SIZE, (float)SHADOW_SIZE, 0, 1};
-        ctx_->RSSetViewports(1, &vp);
         ctx_->RSSetState(rsShadow_.get());
         ctx_->OMSetDepthStencilState(dsWrite_.get(), 0);
         ctx_->IASetInputLayout(ilMesh_.get());
         ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx_->VSSetShader(vsShadow_.get(), nullptr, 0);
         ctx_->PSSetShader(nullptr, nullptr, 0);
-        for (const Draw& d : draws_) {
-            if (!d.p.castShadow || !visible(d, shadowFrustum_)) continue;
-            const GpuMesh& m = meshes_[d.mesh];
-            ObjectCB ob = {};
-            memcpy(ob.world, d.world.m, 64);
-            upload(cbObject_.get(), &ob, sizeof(ob));
-            bindMesh(m);
-            for (const SubMesh& s : m.sub) {
-                int mi = d.p.materialOverride >= 0 ? d.p.materialOverride : s.material;
-                if (mi >= 0 && mi < (int)materials_.size() && !materials_[mi].castShadow) continue;
-                if (d.p.skipMaterialId >= 0 && s.material == d.p.skipMaterialId) continue;
-                ctx_->DrawIndexed(s.count, s.start, 0);
-                drawCalls_++;
+        for (int c = 0; c < numCascades_; c++) {
+            D3D11_VIEWPORT vp = {(float)((c % 2) * SHADOW_SIZE), (float)((c / 2) * SHADOW_SIZE), (float)SHADOW_SIZE, (float)SHADOW_SIZE, 0, 1};
+            ctx_->RSSetViewports(1, &vp);
+            int ci[4] = {c, 0, 0, 0};
+            upload(cbCascade_.get(), ci, sizeof(ci));
+            for (const Draw& d : draws_) {
+                if (!d.p.castShadow || !visible(d, shadowFrustum_[c])) continue;
+                const GpuMesh& m = meshes_[d.mesh];
+                ObjectCB ob = {};
+                memcpy(ob.world, d.world.m, 64);
+                upload(cbObject_.get(), &ob, sizeof(ob));
+                bindMesh(m);
+                for (const SubMesh& s : m.sub) {
+                    int mi = d.p.materialOverride >= 0 ? d.p.materialOverride : s.material;
+                    if (mi >= 0 && mi < (int)materials_.size() && !materials_[mi].castShadow) continue;
+                    if (d.p.skipMaterialId >= 0 && s.material == d.p.skipMaterialId) continue;
+                    ctx_->DrawIndexed(s.count, s.start, 0);
+                    drawCalls_++;
+                }
             }
         }
     }
 
     void renderScene() {
-        ID3D11RenderTargetView* rtv = msaa_ > 1 ? hdrMSRTV_.get() : hdrRTV_.get();
-        float clear[4] = {0, 0, 0, 1};
-        ctx_->OMSetRenderTargets(1, &rtv, depthDSV_.get());
-        ctx_->ClearRenderTargetView(rtv, clear);
+        ID3D11RenderTargetView* rtvs[2] = {msaa_ > 1 ? hdrMSRTV_.get() : hdrRTV_.get(),
+                                           msaa_ > 1 ? gbufMSRTV_.get() : gbufRTV_.get()};
+        float clear[4] = {0, 0, 0, 30000.0f};
+        float clearG[4] = {0.5f, 0.5f, 0, 1};
+        ctx_->OMSetRenderTargets(2, rtvs, depthDSV_.get());
+        ctx_->ClearRenderTargetView(rtvs[0], clear);
+        ctx_->ClearRenderTargetView(rtvs[1], clearG);
         ctx_->ClearDepthStencilView(depthDSV_.get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
         D3D11_VIEWPORT vp = {0, 0, (float)w_, (float)h_, 0, 1};
         ctx_->RSSetViewports(1, &vp);
@@ -680,10 +743,16 @@ private:
         ctx_->Draw(3, 0);
         drawCalls_++;
 
+        // Transparent effects draw into the colour target only.
+        ctx_->OMSetRenderTargets(1, rtvs, depthDSV_.get());
         renderParticles();
         renderPrecipitation();
+        ctx_->OMSetRenderTargets(0, nullptr, nullptr);
 
-        if (msaa_ > 1) ctx_->ResolveSubresource(hdrTex_.get(), 0, hdrMSTex_.get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        if (msaa_ > 1) {
+            ctx_->ResolveSubresource(hdrTex_.get(), 0, hdrMSTex_.get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            if (ssrOn_) ctx_->ResolveSubresource(gbufTex_.get(), 0, gbufMSTex_.get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+        }
     }
 
     void renderParticles() {
@@ -715,7 +784,7 @@ private:
         ctx_->IASetInputLayout(ilParticle_.get());
         ctx_->VSSetShader(vsParticle_.get(), nullptr, 0);
         ctx_->PSSetShader(psParticle_.get(), nullptr, 0);
-        ctx_->OMSetBlendState(bsAlpha_.get(), nullptr, 0xFFFFFFFF);
+        ctx_->OMSetBlendState(bsKeepAlpha_.get(), nullptr, 0xFFFFFFFF);
         ctx_->OMSetDepthStencilState(dsRead_.get(), 0);
         ctx_->RSSetState(rsNone_.get());
         ctx_->DrawIndexed(n * 6, 0, 0);
@@ -733,7 +802,7 @@ private:
         ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx_->VSSetShader(vsPrecip_.get(), nullptr, 0);
         ctx_->PSSetShader(psPrecip_.get(), nullptr, 0);
-        ctx_->OMSetBlendState(bsAlpha_.get(), nullptr, 0xFFFFFFFF);
+        ctx_->OMSetBlendState(bsKeepAlpha_.get(), nullptr, 0xFFFFFFFF);
         ctx_->OMSetDepthStencilState(dsRead_.get(), 0);
         ctx_->RSSetState(rsNone_.get());
         ctx_->DrawIndexed(n * 6, 0, 0);
@@ -742,17 +811,17 @@ private:
     }
 
     void postPass(ID3D11RenderTargetView* rtv, int w, int h, ID3D11PixelShader* shader, ID3D11ShaderResourceView* a,
-                  ID3D11ShaderResourceView* b, int srcW, int srcH) {
-        ID3D11ShaderResourceView* nulls[2] = {nullptr, nullptr};
-        ctx_->PSSetShaderResources(0, 2, nulls);
+                  ID3D11ShaderResourceView* b, int srcW, int srcH, ID3D11ShaderResourceView* c = nullptr) {
+        ID3D11ShaderResourceView* nulls[3] = {nullptr, nullptr, nullptr};
+        ctx_->PSSetShaderResources(0, 3, nulls);
         ctx_->OMSetRenderTargets(1, &rtv, nullptr);
         D3D11_VIEWPORT vp = {0, 0, (float)w, (float)h, 0, 1};
         ctx_->RSSetViewports(1, &vp);
         float pp[4] = {(float)srcW, (float)srcH, 1.0f / srcW, 1.0f / srcH};
         upload(cbPost_.get(), pp, sizeof(pp));
         ctx_->PSSetShader(shader, nullptr, 0);
-        ID3D11ShaderResourceView* srvs[2] = {a, b};
-        ctx_->PSSetShaderResources(0, 2, srvs);
+        ID3D11ShaderResourceView* srvs[3] = {a, b, c};
+        ctx_->PSSetShaderResources(0, 3, srvs);
         ctx_->Draw(3, 0);
         drawCalls_++;
     }
@@ -764,12 +833,23 @@ private:
         ctx_->IASetInputLayout(nullptr);
         ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx_->VSSetShader(vsFull_.get(), nullptr, 0);
-        postPass(bloomRTVA_.get(), bw_, bh_, psBright_.get(), hdrSRV_.get(), nullptr, w_, h_);
+        ID3D11ShaderResourceView* scene = hdrSRV_.get();
+        if (ssrOn_) {
+            postPass(ssrRTVA_.get(), hw_, hh_, psSSR_.get(), hdrSRV_.get(), gbufSRV_.get(), w_, h_);
+            postPass(ssrRTVB_.get(), hw_, hh_, psBlurRH_.get(), ssrSRVA_.get(), nullptr, hw_, hh_);
+            postPass(ssrRTVA_.get(), hw_, hh_, psBlurRV_.get(), ssrSRVB_.get(), nullptr, hw_, hh_);
+            postPass(sceneBRTV_.get(), w_, h_, psCombine_.get(), hdrSRV_.get(), ssrSRVA_.get(), w_, h_);
+            scene = sceneBSRV_.get();
+        }
+        postPass(bloomRTVA_.get(), bw_, bh_, psBright_.get(), scene, nullptr, w_, h_);
         postPass(bloomRTVB_.get(), bw_, bh_, psBlurH_.get(), bloomSRVA_.get(), nullptr, bw_, bh_);
         postPass(bloomRTVA_.get(), bw_, bh_, psBlurV_.get(), bloomSRVB_.get(), nullptr, bw_, bh_);
-        postPass(backRTV_.get(), w_, h_, psTonemap_.get(), hdrSRV_.get(), bloomSRVA_.get(), w_, h_);
-        ID3D11ShaderResourceView* nulls[2] = {nullptr, nullptr};
-        ctx_->PSSetShaderResources(0, 2, nulls);
+        postPass(bloomRTVC_.get(), cw_, ch_, psDown_.get(), bloomSRVA_.get(), nullptr, bw_, bh_);
+        postPass(bloomRTVD_.get(), cw_, ch_, psBlurH_.get(), bloomSRVC_.get(), nullptr, cw_, ch_);
+        postPass(bloomRTVC_.get(), cw_, ch_, psBlurV_.get(), bloomSRVD_.get(), nullptr, cw_, ch_);
+        postPass(backRTV_.get(), w_, h_, psTonemap_.get(), scene, bloomSRVA_.get(), w_, h_, bloomSRVC_.get());
+        ID3D11ShaderResourceView* nulls[3] = {nullptr, nullptr, nullptr};
+        ctx_->PSSetShaderResources(0, 3, nulls);
     }
 
     void pushQuad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, Vec4 c) {
@@ -860,23 +940,30 @@ private:
     }
 
     // ------------------------------------------------------------ state
-    int w_ = 0, h_ = 0, bw_ = 0, bh_ = 0, msaa_ = 4;
+    int w_ = 0, h_ = 0, bw_ = 0, bh_ = 0, cw_ = 0, ch_ = 0, hw_ = 0, hh_ = 0, msaa_ = 4;
+    bool ssrEnabled_ = true, cascadesEnabled_ = true, ssrOn_ = false;
+    int numCascades_ = CASCADES;
+    float cascadeTexel_[CASCADES] = {};
     std::string deviceName_;
     Com<ID3D11Device> dev_;
     Com<ID3D11DeviceContext> ctx_;
     Com<IDXGISwapChain> swap_;
     Com<ID3D11RenderTargetView> backRTV_;
-    Com<ID3D11Texture2D> hdrMSTex_, hdrTex_, bloomTexA_, bloomTexB_;
-    Com<ID3D11RenderTargetView> hdrMSRTV_, hdrRTV_, bloomRTVA_, bloomRTVB_;
-    Com<ID3D11ShaderResourceView> hdrSRV_, bloomSRVA_, bloomSRVB_, fontSRV_, shadowSRV_;
+    Com<ID3D11Texture2D> hdrMSTex_, hdrTex_, bloomTexA_, bloomTexB_, bloomTexC_, bloomTexD_;
+    Com<ID3D11RenderTargetView> hdrMSRTV_, hdrRTV_, bloomRTVA_, bloomRTVB_, bloomRTVC_, bloomRTVD_;
+    Com<ID3D11ShaderResourceView> hdrSRV_, bloomSRVA_, bloomSRVB_, bloomSRVC_, bloomSRVD_, fontSRV_, shadowSRV_;
+    Com<ID3D11Texture2D> gbufMSTex_, gbufTex_, sceneBTex_, ssrTexA_, ssrTexB_;
+    Com<ID3D11RenderTargetView> gbufMSRTV_, gbufRTV_, sceneBRTV_, ssrRTVA_, ssrRTVB_;
+    Com<ID3D11ShaderResourceView> gbufSRV_, sceneBSRV_, ssrSRVA_, ssrSRVB_;
     Com<ID3D11DepthStencilView> depthDSV_, shadowDSV_;
     Com<ID3D11VertexShader> vsMain_, vsShadow_, vsSky_, vsParticle_, vsFull_, vsUI_, vsPrecip_;
     Com<ID3D11PixelShader> psMain_, psSky_, psParticle_, psBright_, psBlurH_, psBlurV_, psTonemap_, psUI_, psPrecip_;
+    Com<ID3D11PixelShader> psDown_, psBlurRH_, psBlurRV_, psSSR_, psCombine_;
     Com<ID3D11InputLayout> ilMesh_, ilParticle_, ilUI_;
-    Com<ID3D11Buffer> cbFrame_, cbObject_, cbPost_, vbParticles_, vbUI_, ibQuads_;
+    Com<ID3D11Buffer> cbFrame_, cbObject_, cbPost_, cbCascade_, vbParticles_, vbUI_, ibQuads_;
     Com<ID3D11RasterizerState> rsBack_, rsNone_, rsShadow_;
     Com<ID3D11DepthStencilState> dsWrite_, dsRead_, dsOff_;
-    Com<ID3D11BlendState> bsAlpha_;
+    Com<ID3D11BlendState> bsAlpha_, bsKeepAlpha_;
     Com<ID3D11SamplerState> smpWrap_, smpClamp_, smpShadow_;
 
     std::vector<GpuMesh> meshes_;
@@ -889,8 +976,9 @@ private:
     std::vector<Draw> draws_;
     std::vector<Particle> particles_;
     std::vector<UIVertex> uiVerts_;
-    Mat4 view_ = identity(), proj_ = identity(), viewProj_ = identity(), shadowViewProj_ = identity();
-    Plane frustum_[6] = {}, shadowFrustum_[6] = {};
+    Mat4 view_ = identity(), proj_ = identity(), viewProj_ = identity();
+    Mat4 shadowVP_[CASCADES] = {identity(), identity(), identity()};
+    Plane frustum_[6] = {}, shadowFrustum_[CASCADES][6] = {};
     Vec3 camRight_, camUp_;
     bool shadowsOn_ = true;
     int drawCalls_ = 0;

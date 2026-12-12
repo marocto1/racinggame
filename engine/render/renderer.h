@@ -42,7 +42,7 @@ struct Particle {
     Vec3 color{0.85f, 0.85f, 0.85f};
 };
 
-constexpr int MAX_LIGHTS = 24;
+constexpr int MAX_LIGHTS = 48;
 
 struct FrameSettings {
     Vec3 camPos, camFwd{0, 0, 1}, camUp{0, 1, 0};
@@ -59,14 +59,29 @@ struct FrameSettings {
     float starBrightness = 0.0f;
     float exposure = 1.0f;
     float bloomStrength = 0.06f;
-    Vec3 shadowFocus;          // centre of the shadow map
-    float shadowExtent = 90;   // half size of the shadow box in metres
+    Vec3 shadowFocus;          // centre of the near shadow cascade
+    float shadowExtent = 90;   // half size of the near cascade in metres; the mid and far
+                               // cascades cover 3x and 10x that around the camera
     float time = 0;
     int debugView = 0;  // 1 = shadow factor
     float wetness = 0, snow = 0;       // surface weather, 0..1
     int precipitation = 0;             // 0 none, 1 rain, 2 snow
     float precipIntensity = 0;         // 0..1
     std::vector<Light> lights;
+
+    // ---- look (v0.7)
+    float ssr = 1.0f;              // screen-space reflections strength (0 = off)
+    float lightScatter = 0.0f;     // light halos in haze / rain around lamps and headlights
+    float heightFog = 0.0f;        // extra ground-hugging fog density
+    float heightFogFalloff = 0.08f;// 1/m
+    Vec3 gradeShadows{1, 1, 1};    // colour tint of the dark tones
+    Vec3 gradeHighlights{1, 1, 1}; // colour tint of the bright tones
+    float saturation = 1.06f;
+    float contrast = 1.0f;
+    float vignette = 0.35f;
+    float chromatic = 0.0f;        // lens fringing at the screen edges
+    float grain = 0.0f;            // film grain
+    float speedBlur = 0.0f;        // radial blur (0..1), used at high speed
 };
 
 struct DrawParams {
@@ -92,6 +107,8 @@ public:
     virtual int createMaterial(const Material& m) = 0;
     virtual Material& material(int id) = 0;
     virtual int createMesh(const MeshData& m) = 0;
+    // Frees a mesh's GPU buffers (its id becomes an empty slot that draws ignore).
+    virtual void destroyMesh(int id) = 0;
 
     // Frame. Draws are queued and executed in endFrame (shadow pass, opaque,
     // sky, particles, bloom + tonemap, UI, present).
@@ -113,6 +130,8 @@ public:
     virtual bool setSurface(void* window) { (void)window; return true; }
     // Render resolution scale (mobile performance), 0.4..1.
     virtual void setRenderScale(float s) { (void)s; }
+    // Optional effects that cost GPU time (phones turn them off at low quality).
+    virtual void setEffects(bool ssr, bool cascades) { (void)ssr; (void)cascades; }
 
     // UI coordinates are multiplied by this (bigger UI on phones). Layout code
     // works in UI units: uiWidth() x uiHeight().

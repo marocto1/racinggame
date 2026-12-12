@@ -1,7 +1,8 @@
 // OpenGL ES 3.0 backend (Android phones; also runs on desktop Linux through
 // Mesa for testing). Same pipeline as the D3D11 backend:
-// shadow map -> HDR scene (MSAA renderbuffer) -> sky -> particles -> precipitation
-// -> resolve -> bloom (1/4) -> ACES tonemap to the window -> UI.
+// cascaded shadow atlas -> HDR scene + normal/roughness target (MSAA renderbuffers)
+// -> sky -> particles -> precipitation -> resolve -> screen-space reflections (1/2)
+// -> combine -> bloom (1/4 and 1/16) -> ACES tonemap + grading to the window -> UI.
 // The scene can be rendered at a lower resolution (render scale) and is scaled
 // up by the tonemap pass; the UI is always drawn at full resolution.
 #include "renderer.h"
@@ -27,13 +28,16 @@ namespace {
 
 struct LightGPU { float posRange[4], colorOuter[4], dirInner[4]; };
 
+const int CASCADES = 3;
+
 struct FrameUB {
     float viewProj[16];
-    float shadowViewProj[16];
+    float shadowVP[CASCADES][16];
     float camPos[4], sunDir[4], sunColor[4], ambSky[4], ambGround[4], skyZenith[4], skyHorizon[4], fogColor[4];
     float camRight[4], camUp[4], camFwd[4], screen[4];
     float debug[4];
     float weather[4];
+    float cascade[4], grade0[4], grade1[4], post0[4], post1[4];
     LightGPU lights[MAX_LIGHTS];
 };
 
@@ -199,6 +203,20 @@ public:
         return (int)meshes_.size() - 1;
     }
 
+    void destroyMesh(int id) override {
+        if (id < 0 || id >= (int)meshes_.size()) return;
+        GpuMesh& m = meshes_[id];
+        if (m.vao) glDeleteVertexArrays(1, &m.vao);
+        if (m.vb) glDeleteBuffers(1, &m.vb);
+        if (m.ib) glDeleteBuffers(1, &m.ib);
+        m = GpuMesh();
+    }
+
+    void setEffects(bool ssr, bool cascades) override {
+        ssrEnabled_ = ssr;
+        cascadesEnabled_ = cascades;
+    }
+
     void beginFrame(const FrameSettings& fs) override {
         fs_ = fs;
         draws_.clear();
@@ -207,7 +225,7 @@ public:
     }
 
     void drawMesh(int mesh, const Mat4& world, const DrawParams& p) override {
-        if (mesh < 0 || mesh >= (int)meshes_.size()) return;
+        if (mesh < 0 || mesh >= (int)meshes_.size() || !meshes_[mesh].vao) return;
         draws_.push_back({mesh, world, p});
     }
 
@@ -364,9 +382,9 @@ private:
             if (idx != GL_INVALID_INDEX) glUniformBlockBinding(p.id, idx, b);
         }
         glUseProgram(p.id);
-        const char* samplers[] = {"texAlbedo", "texShadow", "texPost0", "texPost1", "texFont"};
-        const int units[] = {0, 1, 0, 1, 0};
-        for (int k = 0; k < 5; k++) {
+        const char* samplers[] = {"texAlbedo", "texShadow", "texPost0", "texPost1", "texPost2", "texFont"};
+        const int units[] = {0, 1, 0, 1, 2, 0};
+        for (int k = 0; k < 6; k++) {
             GLint loc = glGetUniformLocation(p.id, samplers[k]);
             if (loc >= 0) glUniform1i(loc, units[k]);
         }
@@ -378,9 +396,11 @@ private:
             !link(progSky_, kVSSky, kFSSky, "sky") || !link(progParticle_, kVSParticle, kFSParticle, "particle") ||
             !link(progPrecip_, kVSPrecip, kFSPrecip, "precip") || !link(progBright_, kVSFull, kFSBright, "bright") ||
             !link(progBlur_, kVSFull, kFSBlur, "blur") || !link(progTonemap_, kVSFull, kFSTonemap, "tonemap") ||
-            !link(progUI_, kVSUI, kFSUI, "ui"))
+            !link(progUI_, kVSUI, kFSUI, "ui") || !link(progDown_, kVSFull, kFSDown, "down") ||
+            !link(progSSR_, kVSFull, kFSSSR, "ssr") || !link(progCombine_, kVSFull, kFSCombine, "combine"))
             return false;
         blurDirLoc_ = glGetUniformLocation(progBlur_.id, "blurDir");
+        cascadeLoc_ = glGetUniformLocation(progShadow_.id, "cascadeIndex");
         return true;
     }
 
@@ -450,7 +470,7 @@ private:
     void createShadowMap() {
         glGenTextures(1, &shadowTex_);
         glBindTexture(GL_TEXTURE_2D, shadowTex_);
-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT24, shadowSize_, shadowSize_);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT24, shadowSize_ * 2, shadowSize_ * 2);  // 2x2 cascade atlas
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -468,13 +488,13 @@ private:
 
     struct Target { GLuint tex = 0, fbo = 0; int w = 0, h = 0; };
 
-    void makeTarget(Target& t, int w, int h) {
+    void makeTarget(Target& t, int w, int h, GLenum format = 0) {
         if (t.fbo) glDeleteFramebuffers(1, &t.fbo);
         if (t.tex) glDeleteTextures(1, &t.tex);
         t.w = w; t.h = h;
         glGenTextures(1, &t.tex);
         glBindTexture(GL_TEXTURE_2D, t.tex);
-        glTexStorage2D(GL_TEXTURE_2D, 1, hdrFormat_, w, h);
+        glTexStorage2D(GL_TEXTURE_2D, 1, format ? format : hdrFormat_, w, h);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -490,11 +510,13 @@ private:
         if (sw_ < 16) sw_ = 16;
         if (sh_ < 16) sh_ = 16;
         makeTarget(hdr_, sw_, sh_);
-        // Depth (and the multisampled colour, when MSAA is on) live in renderbuffers.
+        makeTarget(gbuf_, sw_, sh_, GL_RGBA8);
+        // Depth (and the multisampled colour targets, when MSAA is on) live in renderbuffers.
         if (sceneFBO_) glDeleteFramebuffers(1, &sceneFBO_);
         if (msColorRB_) glDeleteRenderbuffers(1, &msColorRB_);
+        if (msGbufRB_) glDeleteRenderbuffers(1, &msGbufRB_);
         if (depthRB_) glDeleteRenderbuffers(1, &depthRB_);
-        sceneFBO_ = msColorRB_ = depthRB_ = 0;
+        sceneFBO_ = msColorRB_ = msGbufRB_ = depthRB_ = 0;
         int samples = msaa_;
         for (;;) {
             glGenFramebuffers(1, &sceneFBO_);
@@ -507,18 +529,26 @@ private:
                 glBindRenderbuffer(GL_RENDERBUFFER, msColorRB_);
                 glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, hdrFormat_, sw_, sh_);
                 glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, msColorRB_);
+                glGenRenderbuffers(1, &msGbufRB_);
+                glBindRenderbuffer(GL_RENDERBUFFER, msGbufRB_);
+                glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_RGBA8, sw_, sh_);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_RENDERBUFFER, msGbufRB_);
             } else {
                 glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, sw_, sh_);
                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, hdr_.tex, 0);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, gbuf_.tex, 0);
             }
             glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthRB_);
+            GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+            glDrawBuffers(2, bufs);
             GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
             if (st == GL_FRAMEBUFFER_COMPLETE) break;
             logf("scene FBO incomplete (0x%x, %d samples, fmt 0x%x)", st, samples, hdrFormat_);
             glDeleteFramebuffers(1, &sceneFBO_);
             glDeleteRenderbuffers(1, &depthRB_);
             if (msColorRB_) glDeleteRenderbuffers(1, &msColorRB_);
-            sceneFBO_ = depthRB_ = msColorRB_ = 0;
+            if (msGbufRB_) glDeleteRenderbuffers(1, &msGbufRB_);
+            sceneFBO_ = depthRB_ = msColorRB_ = msGbufRB_ = 0;
             if (samples > 1) { samples = 1; continue; }
             if (hdrFormat_ != GL_RGBA8) {  // last resort: no HDR
                 hdrFormat_ = GL_RGBA8;
@@ -532,6 +562,13 @@ private:
         bw_ = (sw_ + 3) / 4; bh_ = (sh_ + 3) / 4;
         makeTarget(bloomA_, bw_, bh_);
         makeTarget(bloomB_, bw_, bh_);
+        cw_ = (bw_ + 3) / 4; ch_ = (bh_ + 3) / 4;
+        makeTarget(bloomC_, cw_, ch_);
+        makeTarget(bloomD_, cw_, ch_);
+        hw_ = (sw_ + 1) / 2; hh_ = (sh_ + 1) / 2;
+        makeTarget(ssrA_, hw_, hh_);
+        makeTarget(ssrB_, hw_, hh_);
+        makeTarget(sceneB_, sw_, sh_);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         return true;
     }
@@ -547,25 +584,38 @@ private:
 
         Vec3 L = normalize(f.sunDir);
         Vec3 up = std::fabs(L.y) > 0.99f ? Vec3{0, 0, 1} : Vec3{0, 1, 0};
-        float ext = f.shadowExtent;
         Mat4 lv = lookAtLH({0, 0, 0}, L, up);
-        Vec3 fc = transformPoint(lv, f.shadowFocus);
-        float texel = (ext * 2) / shadowSize_;
-        fc.x = std::floor(fc.x / texel) * texel;
-        fc.y = std::floor(fc.y / texel) * texel;
-        Mat4 back = translation({-fc.x, -fc.y, -fc.z + 400.0f});
-        Mat4 sproj = orthoLH(ext * 2, ext * 2, 1.0f, 900.0f);
-        shadowViewProj_ = mul(mul(lv, back), sproj);
-        extractPlanes(shadowViewProj_, shadowFrustum_);
+        Vec3 fwdH = Vec3{f.camFwd.x, 0, f.camFwd.z};
+        fwdH = length(fwdH) > 1e-3f ? normalize(fwdH) : Vec3{0, 0, 1};
+        const float scale[CASCADES] = {1.0f, 3.2f, 10.0f};
+        for (int c = 0; c < CASCADES; c++) {
+            float ext = f.shadowExtent * scale[c];
+            Vec3 focus = c == 0 ? f.shadowFocus : f.camPos + fwdH * (ext * 0.55f);
+            Vec3 fc = transformPoint(lv, focus);
+            float texel = (ext * 2) / shadowSize_;
+            fc.x = std::floor(fc.x / texel) * texel;
+            fc.y = std::floor(fc.y / texel) * texel;
+            float depth = std::max(900.0f, ext * 4.0f);
+            Mat4 back = translation({-fc.x, -fc.y, -fc.z + depth * 0.45f});
+            Mat4 sproj = orthoLH(ext * 2, ext * 2, 1.0f, depth);
+            shadowVP_[c] = mul(mul(lv, back), sproj);
+            extractPlanes(shadowVP_[c], shadowFrustum_[c]);
+            cascadeTexel_[c] = texel;
+        }
+        numCascades_ = cascadesEnabled_ ? CASCADES : 1;
+        if (!cascadesEnabled_) {  // phones at low quality: one map, no far cascades
+            for (int c = 1; c < CASCADES; c++) { shadowVP_[c] = shadowVP_[0]; cascadeTexel_[c] = cascadeTexel_[0]; }
+        }
         shadowsOn_ = L.y < -0.02f;
+        ssrOn_ = ssrEnabled_ && floatRT_ && hdrFormat_ != GL_RGBA8 && f.ssr > 0.001f;
 
         FrameUB cb = {};
         memcpy(cb.viewProj, viewProj_.m, 64);
-        memcpy(cb.shadowViewProj, shadowViewProj_.m, 64);
+        for (int c = 0; c < CASCADES; c++) memcpy(cb.shadowVP[c], shadowVP_[c].m, 64);
         set4(cb.camPos, f.camPos, f.time);
         set4(cb.sunDir, L, f.exposure);
         set4(cb.sunColor, f.sunColor, f.fogDensity);
-        set4(cb.ambSky, f.ambientSky, 1.0f / shadowSize_);
+        set4(cb.ambSky, f.ambientSky, 0.0f);
         set4(cb.ambGround, f.ambientGround, shadowsOn_ ? 1.0f : 0.0f);
         set4(cb.skyZenith, f.skyZenith, f.cloudCover);
         set4(cb.skyHorizon, f.skyHorizon, f.starBrightness);
@@ -582,6 +632,13 @@ private:
         cb.debug[0] = (float)f.debugView;
         cb.weather[0] = f.wetness; cb.weather[1] = f.snow; cb.weather[2] = (float)f.precipitation; cb.weather[3] = f.precipIntensity;
         cb.screen[0] = (float)w_; cb.screen[1] = (float)h_; cb.screen[2] = 1.0f / w_; cb.screen[3] = 1.0f / h_;
+        cb.cascade[0] = cascadeTexel_[0]; cb.cascade[1] = cascadeTexel_[1]; cb.cascade[2] = cascadeTexel_[2];
+        cb.cascade[3] = 1.0f / (shadowSize_ * 2);
+        set4(cb.grade0, f.gradeShadows, f.saturation);
+        set4(cb.grade1, f.gradeHighlights, f.contrast);
+        cb.post0[0] = f.vignette; cb.post0[1] = f.chromatic; cb.post0[2] = f.grain; cb.post0[3] = f.speedBlur;
+        cb.post1[0] = ssrOn_ ? f.ssr : 0.0f; cb.post1[1] = f.lightScatter;
+        cb.post1[2] = f.heightFog; cb.post1[3] = std::max(f.heightFogFalloff, 0.001f);
         for (int k = 0; k < n; k++) {
             const Light& l = f.lights[k];
             set4(cb.lights[k].posRange, l.pos, l.range);
@@ -641,21 +698,27 @@ private:
 
     void buildObjectData() {
         objData_.clear();
-        shadowItems_.clear();
+        for (auto& v : shadowItems_) v.clear();
         sceneItems_.clear();
         for (int di = 0; di < (int)draws_.size(); di++) {
             const Draw& d = draws_[di];
-            if (shadowsOn_ && d.p.castShadow && visible(d, shadowFrustum_)) {
-                ObjectUB ob = {};
-                memcpy(ob.world, d.world.m, 64);
-                size_t off = pushObject(ob);
-                const GpuMesh& m = meshes_[d.mesh];
-                for (int si = 0; si < (int)m.sub.size(); si++) {
-                    const SubMesh& s = m.sub[si];
-                    int mi = d.p.materialOverride >= 0 ? d.p.materialOverride : s.material;
-                    if (mi >= 0 && mi < (int)materials_.size() && !materials_[mi].castShadow) continue;
-                    if (d.p.skipMaterialId >= 0 && s.material == d.p.skipMaterialId) continue;
-                    shadowItems_.push_back({di, si, mi, off});
+            if (shadowsOn_ && d.p.castShadow) {
+                size_t off = (size_t)-1;
+                for (int c = 0; c < numCascades_; c++) {
+                    if (!visible(d, shadowFrustum_[c])) continue;
+                    if (off == (size_t)-1) {
+                        ObjectUB ob = {};
+                        memcpy(ob.world, d.world.m, 64);
+                        off = pushObject(ob);
+                    }
+                    const GpuMesh& m = meshes_[d.mesh];
+                    for (int si = 0; si < (int)m.sub.size(); si++) {
+                        const SubMesh& s = m.sub[si];
+                        int mi = d.p.materialOverride >= 0 ? d.p.materialOverride : s.material;
+                        if (mi >= 0 && mi < (int)materials_.size() && !materials_[mi].castShadow) continue;
+                        if (d.p.skipMaterialId >= 0 && s.material == d.p.skipMaterialId) continue;
+                        shadowItems_[c].push_back({di, si, mi, off});
+                    }
                 }
             }
             if (!visible(d, frustum_)) continue;
@@ -692,7 +755,7 @@ private:
 
     void renderShadows() {
         glBindFramebuffer(GL_FRAMEBUFFER, shadowFBO_);
-        glViewport(0, 0, shadowSize_, shadowSize_);
+        glViewport(0, 0, shadowSize_ * 2, shadowSize_ * 2);
         glDepthMask(GL_TRUE);
         glClear(GL_DEPTH_BUFFER_BIT);
         if (!shadowsOn_) return;
@@ -703,19 +766,23 @@ private:
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(2.0f, 2.0f);
         glUseProgram(progShadow_.id);
-        int lastMesh = -1;
-        size_t lastOff = (size_t)-1;
-        for (const Item& it : shadowItems_) {
-            const Draw& d = draws_[it.draw];
-            const GpuMesh& m = meshes_[d.mesh];
-            if (d.mesh != lastMesh) { glBindVertexArray(m.vao); lastMesh = d.mesh; }
-            if (it.offset != lastOff) {
-                glBindBufferRange(GL_UNIFORM_BUFFER, 1, ubObject_, it.offset, sizeof(ObjectUB));
-                lastOff = it.offset;
+        for (int c = 0; c < numCascades_; c++) {
+            glViewport((c % 2) * shadowSize_, (c / 2) * shadowSize_, shadowSize_, shadowSize_);
+            glUniform1i(cascadeLoc_, c);
+            int lastMesh = -1;
+            size_t lastOff = (size_t)-1;
+            for (const Item& it : shadowItems_[c]) {
+                const Draw& d = draws_[it.draw];
+                const GpuMesh& m = meshes_[d.mesh];
+                if (d.mesh != lastMesh) { glBindVertexArray(m.vao); lastMesh = d.mesh; }
+                if (it.offset != lastOff) {
+                    glBindBufferRange(GL_UNIFORM_BUFFER, 1, ubObject_, it.offset, sizeof(ObjectUB));
+                    lastOff = it.offset;
+                }
+                const SubMesh& s = m.sub[it.sub];
+                glDrawElements(GL_TRIANGLES, s.count, GL_UNSIGNED_INT, (void*)(size_t)(s.start * 4));
+                drawCalls_++;
             }
-            const SubMesh& s = m.sub[it.sub];
-            glDrawElements(GL_TRIANGLES, s.count, GL_UNSIGNED_INT, (void*)(size_t)(s.start * 4));
-            drawCalls_++;
         }
         glDisable(GL_POLYGON_OFFSET_FILL);
     }
@@ -723,8 +790,10 @@ private:
     void renderScene() {
         glBindFramebuffer(GL_FRAMEBUFFER, sceneFBO_);
         glViewport(0, 0, sw_, sh_);
+        GLenum both[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+        glDrawBuffers(2, both);
         glDepthMask(GL_TRUE);
-        glClearColor(0, 0, 0, 1);
+        glClearColor(0, 0, 0, 30000.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LESS);
@@ -761,19 +830,30 @@ private:
         glDrawArrays(GL_TRIANGLES, 0, 3);
         drawCalls_++;
 
+        // Transparent passes write colour only and keep the depth stored in alpha.
+        GLenum first[2] = {GL_COLOR_ATTACHMENT0, GL_NONE};
+        glDrawBuffers(2, first);
         renderParticles();
         renderPrecipitation();
+        glDrawBuffers(2, both);
 
         glDepthMask(GL_TRUE);
         if (msaa_ > 1) {
             glBindFramebuffer(GL_READ_FRAMEBUFFER, sceneFBO_);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, hdr_.fbo);
             glBlitFramebuffer(0, 0, sw_, sh_, 0, 0, sw_, sh_, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            if (ssrOn_) {
+                glReadBuffer(GL_COLOR_ATTACHMENT1);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuf_.fbo);
+                glBlitFramebuffer(0, 0, sw_, sh_, 0, 0, sw_, sh_, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            }
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
         }
         // Tell tilers the depth buffer need not be written back to memory.
         glBindFramebuffer(GL_FRAMEBUFFER, sceneFBO_);
-        GLenum discard[2] = {GL_DEPTH_ATTACHMENT, GL_COLOR_ATTACHMENT0};
-        glInvalidateFramebuffer(GL_FRAMEBUFFER, msaa_ > 1 ? 2 : 1, discard);
+        GLenum discard[3] = {GL_DEPTH_ATTACHMENT, GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, msaa_ > 1 ? 3 : 1, discard);
     }
 
     void renderParticles() {
@@ -801,7 +881,7 @@ private:
         glBufferSubData(GL_ARRAY_BUFFER, 0, partVerts_.size() * sizeof(ParticleVertex), partVerts_.data());
         glUseProgram(progParticle_.id);
         glEnable(GL_BLEND);
-        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
         glDrawElements(GL_TRIANGLES, n * 6, GL_UNSIGNED_INT, nullptr);
         drawCalls_++;
         glDisable(GL_BLEND);
@@ -815,19 +895,21 @@ private:
         glBindVertexArray(vaoQuadsOnly_);
         glUseProgram(progPrecip_.id);
         glEnable(GL_BLEND);
-        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
         glDrawElements(GL_TRIANGLES, n * 6, GL_UNSIGNED_INT, nullptr);
         drawCalls_++;
         glDisable(GL_BLEND);
     }
 
-    void postPass(GLuint fbo, int w, int h, const Program& p, GLuint a, GLuint b, int srcW, int srcH) {
+    void postPass(GLuint fbo, int w, int h, const Program& p, GLuint a, GLuint b, int srcW, int srcH, GLuint c = 0) {
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glViewport(0, 0, w, h);
         float pp[4] = {(float)srcW, (float)srcH, 1.0f / srcW, 1.0f / srcH};
         glBindBuffer(GL_UNIFORM_BUFFER, ubPost_);
         glBufferData(GL_UNIFORM_BUFFER, 16, pp, GL_DYNAMIC_DRAW);
         glUseProgram(p.id);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, c);
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, b);
         glActiveTexture(GL_TEXTURE0);
@@ -841,13 +923,36 @@ private:
         glDisable(GL_BLEND);
         glDisable(GL_CULL_FACE);
         glBindVertexArray(vaoEmpty_);
-        postPass(bloomA_.fbo, bw_, bh_, progBright_, hdr_.tex, 0, sw_, sh_);
+        GLuint scene = hdr_.tex;
+        if (ssrOn_) {
+            // Reflections at half resolution, then smeared mostly vertically like real
+            // reflections on a wet road, then added to the scene.
+            postPass(ssrA_.fbo, hw_, hh_, progSSR_, hdr_.tex, gbuf_.tex, sw_, sh_);
+            glUseProgram(progBlur_.id);
+            glUniform2f(blurDirLoc_, 0.6f, 0);
+            postPass(ssrB_.fbo, hw_, hh_, progBlur_, ssrA_.tex, 0, hw_, hh_);
+            glUniform2f(blurDirLoc_, 0, 2.2f);
+            postPass(ssrA_.fbo, hw_, hh_, progBlur_, ssrB_.tex, 0, hw_, hh_);
+            postPass(sceneB_.fbo, sw_, sh_, progCombine_, hdr_.tex, ssrA_.tex, sw_, sh_);
+            scene = sceneB_.tex;
+        }
+        postPass(bloomA_.fbo, bw_, bh_, progBright_, scene, 0, sw_, sh_);
         glUseProgram(progBlur_.id);
         glUniform2f(blurDirLoc_, 1, 0);
         postPass(bloomB_.fbo, bw_, bh_, progBlur_, bloomA_.tex, 0, bw_, bh_);
         glUniform2f(blurDirLoc_, 0, 1);
         postPass(bloomA_.fbo, bw_, bh_, progBlur_, bloomB_.tex, 0, bw_, bh_);
-        postPass(0, w_, h_, progTonemap_, hdr_.tex, bloomA_.tex, sw_, sh_);
+        // wide glow: 1/16 resolution
+        postPass(bloomC_.fbo, cw_, ch_, progDown_, bloomA_.tex, 0, bw_, bh_);
+        glUseProgram(progBlur_.id);
+        glUniform2f(blurDirLoc_, 1, 0);
+        postPass(bloomD_.fbo, cw_, ch_, progBlur_, bloomC_.tex, 0, cw_, ch_);
+        glUniform2f(blurDirLoc_, 0, 1);
+        postPass(bloomC_.fbo, cw_, ch_, progBlur_, bloomD_.tex, 0, cw_, ch_);
+        postPass(0, w_, h_, progTonemap_, scene, bloomA_.tex, sw_, sh_, bloomC_.tex);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE0);
     }
 
     void pushQuad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, Vec4 c) {
@@ -926,7 +1031,10 @@ private:
     EGLConfig config_ = nullptr;
     bool pbuffer_ = false;
 
-    int w_ = 0, h_ = 0, sw_ = 0, sh_ = 0, bw_ = 0, bh_ = 0, msaa_ = 1, msaaWanted_ = 1;
+    int w_ = 0, h_ = 0, sw_ = 0, sh_ = 0, bw_ = 0, bh_ = 0, cw_ = 0, ch_ = 0, hw_ = 0, hh_ = 0, msaa_ = 1, msaaWanted_ = 1;
+    bool ssrEnabled_ = true, cascadesEnabled_ = true, ssrOn_ = false;
+    int numCascades_ = CASCADES;
+    float cascadeTexel_[CASCADES] = {};
     float renderScale_ = 1.0f;
     float precipScale_ = 0.6f;
 #ifdef __ANDROID__
@@ -940,14 +1048,15 @@ private:
     std::string deviceName_;
 
     Program progMain_, progShadow_, progSky_, progParticle_, progPrecip_, progBright_, progBlur_, progTonemap_, progUI_;
-    GLint blurDirLoc_ = -1;
+    Program progDown_, progSSR_, progCombine_;
+    GLint blurDirLoc_ = -1, cascadeLoc_ = -1;
     GLuint ubFrame_ = 0, ubObject_ = 0, ubPost_ = 0;
     size_t objCapacity_ = 0;
     GLuint ibQuads_ = 0, vbParticles_ = 0, vbUI_ = 0;
     GLuint vaoParticles_ = 0, vaoUI_ = 0, vaoEmpty_ = 0, vaoQuadsOnly_ = 0;
     GLuint fontTex_ = 0, shadowTex_ = 0, shadowFBO_ = 0;
-    GLuint sceneFBO_ = 0, msColorRB_ = 0, depthRB_ = 0;
-    Target hdr_, bloomA_, bloomB_;
+    GLuint sceneFBO_ = 0, msColorRB_ = 0, msGbufRB_ = 0, depthRB_ = 0;
+    Target hdr_, gbuf_, bloomA_, bloomB_, bloomC_, bloomD_, ssrA_, ssrB_, sceneB_;
 
     std::vector<GpuMesh> meshes_;
     std::vector<GLuint> textures_;
@@ -961,9 +1070,9 @@ private:
     std::vector<ParticleVertex> partVerts_;
     std::vector<UIVertex> uiVerts_;
     std::vector<uint8_t> objData_;
-    std::vector<Item> shadowItems_, sceneItems_;
-    Mat4 view_ = identity(), proj_ = identity(), viewProj_ = identity(), shadowViewProj_ = identity();
-    Plane frustum_[6] = {}, shadowFrustum_[6] = {};
+    std::vector<Item> shadowItems_[CASCADES], sceneItems_;
+    Mat4 view_ = identity(), proj_ = identity(), viewProj_ = identity(), shadowVP_[CASCADES] = {identity(), identity(), identity()};
+    Plane frustum_[6] = {}, shadowFrustum_[CASCADES][6] = {};
     Vec3 camRight_, camUp_;
     bool shadowsOn_ = true;
     int drawCalls_ = 0;
