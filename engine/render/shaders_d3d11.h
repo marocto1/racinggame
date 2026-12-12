@@ -2,6 +2,8 @@
 // HLSL for the Direct3D 11 backend, compiled at start-up with D3DCompile.
 // All lighting is in linear HDR; the tonemap pass writes gamma-corrected output.
 
+// MSVC limits one string literal to ~16 KB (C2026), so the source is split into
+// adjacent pieces of under 8 KB; the compiler joins them into one string.
 static const char* kShaderSource = R"HLSL(
 #define MAX_LIGHTS 48
 struct LightData { float4 posRange; float4 colorOuter; float4 dirInner; };
@@ -181,7 +183,8 @@ float shadowFactor(float3 wp, float3 n, float ndl) {
         float wt = cascade[c];
         float3 offs = n * wt * (1.2 + 2.2 * (1.0 - ndl));
         float4 sp = mul(float4(wp + offs, 1.0), shadowVP[c]);
-        float2 uv = float2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5);
+)HLSL"
+R"HLSL(        float2 uv = float2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5);
         if (any(uv < 0.015) || any(uv > 0.985) || sp.z > 1.0 || sp.z < 0.0) continue;
         float2 auv = uv * 0.5 + float2(c % 2, c / 2) * 0.5;
         float z = sp.z - 0.00025 * (c + 1);
@@ -343,7 +346,8 @@ MRTOut PSSky(SkyOut i) {
     col += sunColor.rgb * smoothstep(0.9993, 0.9997, sd) * 2.5;
     // Haze toward the horizon matches the fog on distant geometry.
     col = lerp(col, fogColor.rgb, saturate(1.0 - abs(d.y) * 9.0) * saturate(sunColor.w * 600.0));
-    col += lightScatter(camPos.xyz, d, 400.0);
+)HLSL"
+R"HLSL(    col += lightScatter(camPos.xyz, d, 400.0);
     MRTOut o;
     o.color = float4(col, 30000.0);
     o.gbuf = float4(0.5, 0.5, 0.0, 1.0);
@@ -502,7 +506,8 @@ float4 PSSSR(FSOut i) : SV_Target {
         if (d > 0.0 && d < max(0.35, (t - prevT) * 1.6)) {
             float lo = prevT, hi = t;
             [unroll] for (int b = 0; b < 5; b++) {
-                float m = (lo + hi) * 0.5;
+)HLSL"
+R"HLSL(                float m = (lo + hi) * 0.5;
                 float3 Qm = P + R * m;
                 float2 um = toUV(mul(float4(Qm, 1.0), viewProj));
                 if (dot(Qm - camPos.xyz, camFwd.xyz) > texPost0.SampleLevel(smpClamp, um, 0).a) hi = m; else lo = m;
