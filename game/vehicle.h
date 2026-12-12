@@ -47,7 +47,18 @@ struct VehicleSetup {
     float lsdPreload = 150.0f, lsdPowerRamp = 0.8f, lsdCoastRamp = 0.5f;
 
     float dragCoef = 0.36f, frontalArea = 1.9f, liftCoef = -0.25f;  // negative lift = downforce
+
+    // Driver feel (v0.7). How fast the front wheels follow the keyboard/pad (1/s), how fast they
+    // come back to centre, and how quickly the steering range shrinks with speed (m/s).
+    float steerRate = 9.0f, steerReturn = 6.0f, steerSpeedFalloff = 22.0f;
+    float absSteerRate = 30.0f;    // mouse / tilt steering smoothing (1/s)
+    float pedalRise = 0.0f;        // throttle/brake ramp (1/s); 0 = instant
+    float yawDamping = 0.0f;       // stability aid: Nm per rad/s of yaw, scaled up with speed
 };
+
+// Ready-made setups for the two driving modes (used by the game and the tests).
+void setupGrip(VehicleSetup& s);   // calm road car: planted, progressive, forgiving
+void setupDrift(VehicleSetup& s);  // loose rear, big steering lock
 
 struct VehicleControls {
     float throttle = 0, brake = 0, handbrake = 0;
@@ -119,4 +130,5 @@ private:
     void applyImpulse(Vec3 point, Vec3 impulse);
     Vec3 invInertiaWorld(Vec3 v) const;
     bool wasHandbrakeClutch_ = false;
+    float throttleIn_ = 0, brakeIn_ = 0;  // smoothed pedals
 };

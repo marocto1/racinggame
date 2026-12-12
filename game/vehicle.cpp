@@ -7,6 +7,41 @@ const float G = 9.81f;
 const float AIR = 1.225f;
 }
 
+void setupGrip(VehicleSetup& s) {
+    // Calm, planted road setup: progressive tyres that keep most of their grip past the peak,
+    // a slight understeer balance, firmer dampers so the body settles quickly, smooth pedals
+    // and steering, a touch more downforce and a gentle yaw stability aid at speed.
+    s.tyreMu = 1.30f; s.tyreShape = 1.75f;
+    s.peakSlipAngle = 9.0f * PI / 180.0f;
+    s.frontGrip = 1.0f; s.rearGrip = 1.25f;
+    s.lsdPreload = 40; s.lsdPowerRamp = 0.25f; s.lsdCoastRamp = 0.15f;
+    s.maxSteer = 32.0f * PI / 180.0f;
+    s.steerAssist = 0.6f;
+    s.arbFront = 34000; s.arbRear = 13000;
+    s.bumpFront = 3900; s.bumpRear = 3400; s.reboundFront = 5900; s.reboundRear = 5200;
+    s.liftCoef = -0.40f;
+    s.steerRate = 5.5f; s.steerReturn = 4.5f; s.steerSpeedFalloff = 7.0f;
+    s.absSteerRate = 14.0f;
+    s.pedalRise = 5.0f;
+    s.yawDamping = 4000.0f;
+}
+
+void setupDrift(VehicleSetup& s) {
+    s.tyreMu = 1.15f; s.tyreShape = 1.35f;
+    s.peakSlipAngle = 8.0f * PI / 180.0f;
+    s.frontGrip = 1.0f; s.rearGrip = 0.95f;
+    s.lsdPreload = 150; s.lsdPowerRamp = 0.8f; s.lsdCoastRamp = 0.5f;
+    s.maxSteer = 52.0f * PI / 180.0f;
+    s.steerAssist = 0.9f;
+    s.arbFront = 30000; s.arbRear = 16000;
+    s.bumpFront = 3400; s.bumpRear = 3000; s.reboundFront = 5100; s.reboundRear = 4500;
+    s.liftCoef = -0.25f;
+    s.steerRate = 8.0f; s.steerReturn = 6.0f; s.steerSpeedFalloff = 22.0f;
+    s.absSteerRate = 24.0f;
+    s.pedalRise = 8.0f;
+    s.yawDamping = 400.0f;
+}
+
 void Vehicle::init() {
     const VehicleSetup& s = setup;
     float frontShare = s.axleRear / (s.axleFront + s.axleRear);
@@ -33,6 +68,7 @@ void Vehicle::reset(Vec3 groundPos, float heading) {
     pos = groundPos + Vec3{0, setup.cgHeight + 0.05f, 0};
     vel = angVel = Vec3{};
     gear = 1;
+    throttleIn_ = brakeIn_ = 0;
     engineOmega = setup.idleRpm * TAU / 60.0f;
     clutchLocked = false;
     shiftTimer = 0;
@@ -126,16 +162,16 @@ void Vehicle::step(const VehicleControls& c, const CollisionWorld& world, float 
     float target;
     if (c.absoluteSteer) {
         target = clampf(c.steer, -1, 1) * s.maxSteer;
-        steerAngle += (target - steerAngle) * expApproach(30.0f, dt);
+        steerAngle += (target - steerAngle) * expApproach(s.absSteerRate, dt);
     } else {
         // Self-aligning: with no input the front wheels follow the direction of
         // travel, which makes drifts holdable on a keyboard or gamepad.
         Vec3 vFront = vel + cross(angVel, F * s.axleFront);
         float vxF = dot(vFront, F), vyF = dot(vFront, R);
         float neutral = vxF > 2.0f ? clampf(std::atan2(vyF, vxF), -s.maxSteer, s.maxSteer) : 0.0f;
-        float speedScale = 1.0f / (1.0f + std::max(0.0f, vlong - 12.0f) / 22.0f);
+        float speedScale = 1.0f / (1.0f + std::max(0.0f, vlong - 12.0f) / s.steerSpeedFalloff);
         target = clampf(neutral * s.steerAssist + c.steer * s.maxSteer * speedScale, -s.maxSteer, s.maxSteer);
-        float rate = std::fabs(c.steer) > 0.01f ? 9.0f : 6.0f;
+        float rate = std::fabs(c.steer) > 0.01f ? s.steerRate : s.steerReturn;
         steerAngle += (target - steerAngle) * expApproach(rate, dt);
     }
 
@@ -182,7 +218,19 @@ void Vehicle::step(const VehicleControls& c, const CollisionWorld& world, float 
 
     // ---------------------------------------------------------------- engine & clutch
     shiftTimer = std::max(0.0f, shiftTimer - dt);
-    float throttle = clampf(c.throttle, 0, 1);
+    // Pedals: a short ramp instead of an on/off switch (keyboards), so the car does not lurch.
+    {
+        float tIn = clampf(c.throttle, 0, 1), bIn = clampf(c.brake, 0, 1);
+        if (s.pedalRise > 0) {
+            throttleIn_ += clampf(tIn - throttleIn_, -2.0f * s.pedalRise * dt, s.pedalRise * dt);
+            brakeIn_ += clampf(bIn - brakeIn_, -3.0f * s.pedalRise * dt, 1.5f * s.pedalRise * dt);
+        } else {
+            throttleIn_ = tIn;
+            brakeIn_ = bIn;
+        }
+    }
+    const float brakeIn = brakeIn_;
+    float throttle = throttleIn_;
     float rpmNow = rpm();
     if (rpmNow > s.limiter) limiterCut = true;
     if (rpmNow < s.limiter - 250) limiterCut = false;
@@ -261,10 +309,10 @@ void Vehicle::step(const VehicleControls& c, const CollisionWorld& world, float 
         w.inertia = s.wheelInertia + (w.driven ? extraInertia : 0);
         // ABS: back off the brake on a wheel that starts to lock.
         float absTarget = 1.0f;
-        if (c.abs && c.brake > 0.05f && w.contact && length(vel) > 2.0f && w.slipRatio < -0.12f)
+        if (c.abs && brakeIn > 0.05f && w.contact && length(vel) > 2.0f && w.slipRatio < -0.12f)
             absTarget = clampf(1.0f + (w.slipRatio + 0.12f) * 6.0f, 0.2f, 1.0f);
         absFactor[i] += (absTarget - absFactor[i]) * expApproach(absTarget < absFactor[i] ? 80.0f : 15.0f, dt);
-        float brakeT = clampf(c.brake, 0, 1) * (w.front ? s.brakeFront : s.brakeRear) * absFactor[i];
+        float brakeT = brakeIn * (w.front ? s.brakeFront : s.brakeRear) * absFactor[i];
         // Stability control: brake the outer front wheel against an oversteer slide.
         if (c.tractionControl && w.front && speedNow > 5.0f) {
             float da = driftAngle();
@@ -352,6 +400,20 @@ void Vehicle::step(const VehicleControls& c, const CollisionWorld& world, float 
     force -= vel * (0.5f * AIR * s.dragCoef * s.frontalArea * std::sqrt(v2));
     force += U * (0.5f * AIR * (-s.liftCoef) * s.frontalArea * v2);
 
+    // Yaw stability aid: damps the yaw rate that the tyres are not asking for (the part beyond
+    // what the car's travel and steering would give), stronger with speed. Keeps the car calm
+    // over bumps and when lifting mid-corner without stopping it from turning.
+    if (s.yawDamping > 0 && speedNow > 3.0f) {
+        float yaw = dot(angVel, U);
+        float wheelbase = s.axleFront + s.axleRear;
+        float natural = vlong * std::tan(steerAngle) / wheelbase;  // kinematic yaw rate for this lock
+        float gripYaw = 0.9f * s.tyreMu * s.weatherGrip * G / speedNow;  // the most the tyres can hold
+        natural = clampf(natural, -gripYaw, gripYaw);
+        float excess = yaw - natural;
+        float k = s.yawDamping * clampf((speedNow - 3.0f) / 25.0f, 0.0f, 1.0f);
+        torque -= U * (excess * k);
+    }
+
     // ---------------------------------------------------------------- integrate
     vel += force / s.mass * dt;
     angVel += invInertiaWorld(torque) * dt;
@@ -374,7 +436,7 @@ void Vehicle::step(const VehicleControls& c, const CollisionWorld& world, float 
     if (c.requestGear != 99) shift(c.requestGear);
     if (c.shiftUp) shift(gear + 1);
     if (c.shiftDown) shift(gear - 1);
-    brakeApplied = c.brake;
+    brakeApplied = brakeIn;
 
     if (!isFinite(pos) || !isFinite(vel) || !isFinite(angVel)) {  // never leave the sim broken
         vel = angVel = Vec3{};

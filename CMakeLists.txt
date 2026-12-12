@@ -84,8 +84,9 @@ else()
     endif()
 endif()
 
-# Copy the car models next to the executable (desktop builds).
+# Copy the car models and sounds next to the executable (desktop builds).
 if(NOT ANDROID)
     add_custom_command(TARGET ${GAME_TARGET} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/assets/models $<TARGET_FILE_DIR:${GAME_TARGET}>/models)
+        COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/assets/models $<TARGET_FILE_DIR:${GAME_TARGET}>/models
+        COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds $<TARGET_FILE_DIR:${GAME_TARGET}>/sounds)
 endif()

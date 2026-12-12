@@ -85,8 +85,7 @@ int main() {
         for (int k = 0; k < 3; k++) {
             Vehicle b;
             b.setup.weatherGrip = grips[k];
-            b.setup.tyreMu = 1.30f; b.setup.tyreShape = 1.6f; b.setup.rearGrip = 1.10f;  // normal-driving setup
-            b.setup.lsdPreload = 40; b.setup.lsdPowerRamp = 0.25f; b.setup.lsdCoastRamp = 0.15f;
+            setupGrip(b.setup);  // normal-driving setup
             b.reset(track.sampleAt(-60).pos, heading);
             for (int i = 0; i < 360 * 30 && b.speed() * 3.6f < 100; i++) b.step(full, world, dt);
             Vec3 p0 = b.pos;
@@ -140,9 +139,7 @@ int main() {
     // 4b) Normal-driving setup (more grip, open-ish diff, TC): a faster, clean lap.
     {
         Vehicle a;
-        a.setup.tyreMu = 1.30f; a.setup.tyreShape = 1.6f; a.setup.rearGrip = 1.10f;
-        a.setup.lsdPreload = 40; a.setup.lsdPowerRamp = 0.25f; a.setup.lsdCoastRamp = 0.15f;
-        a.setup.maxSteer = 34.0f * PI / 180.0f; a.setup.arbRear = 13000;
+        setupGrip(a.setup);
         a.reset(start.pos, heading);
         Autopilot ap;
         int last = track.nearestSample(a.pos);
@@ -167,9 +164,87 @@ int main() {
         CHECK(maxDrift < 12, "normal mode slides too much (%.1f deg)", maxDrift);
     }
 
-    // 5) Drift: handbrake + power in a constant-radius turn.
+    // 4c) Calm handling (v0.7 grip setup vs the old v0.6 normal setup) on a flat skid pad:
+    //     a keyboard lane change at 110 km/h and a lift-off in a fast corner.
     {
+        CollisionWorld pad;
+        const float E = 2000;
+        pad.addTriangle({-E, 0, -E}, {-E, 0, E}, {E, 0, E}, 0);
+        pad.addTriangle({-E, 0, -E}, {E, 0, E}, {E, 0, -E}, 0);
+        pad.build(16);
+        auto oldSetup = [](VehicleSetup& s) {
+            s.tyreMu = 1.30f; s.tyreShape = 1.6f; s.rearGrip = 1.10f;
+            s.lsdPreload = 40; s.lsdPowerRamp = 0.25f; s.lsdCoastRamp = 0.15f;
+            s.maxSteer = 34.0f * PI / 180.0f; s.steerAssist = 0.6f; s.arbRear = 13000;
+        };
+        struct Calm { float slide, yawPeak, overshoot, settle, liftSlide, liftYawJump; };
+        auto measure = [&](bool calmSetup) {
+            Calm r{};
+            Vehicle a;
+            if (calmSetup) setupGrip(a.setup); else oldSetup(a.setup);
+            a.reset({0, 0, -1500}, 0);
+            a.vel = {0, 0, 110 / 3.6f};
+            VehicleControls c;
+            c.tractionControl = true;
+            // hold 110 km/h, wheels straight
+            for (int i = 0; i < 360 * 3; i++) {
+                c.throttle = a.speed() * 3.6f < 110 ? 0.6f : 0.25f;
+                a.step(c, pad, dt);
+            }
+            // lane change: 0.35 s right, 0.35 s left, then let go
+            float t = 0, lastBig = 0;
+            int sign0 = 0;
+            for (int i = 0; i < 360 * 5; i++, t += dt) {
+                c.steer = t < 0.35f ? 1.0f : (t < 0.7f ? -1.0f : 0.0f);
+                c.throttle = 0.3f;
+                a.step(c, pad, dt);
+                float yaw = dot(a.angVel, a.up());
+                r.slide = std::max(r.slide, std::fabs(a.driftAngle()) * 180 / PI);
+                if (t < 0.7f) r.yawPeak = std::max(r.yawPeak, std::fabs(yaw));
+                if (t >= 0.7f) {
+                    int sg = yaw > 0.01f ? 1 : (yaw < -0.01f ? -1 : 0);
+                    if (!sign0 && sg) sign0 = sg;
+                    if (sign0 && sg == -sign0) r.overshoot = std::max(r.overshoot, std::fabs(yaw));
+                    if (std::fabs(yaw) > 0.02f) lastBig = t;
+                }
+            }
+            r.settle = lastBig - 0.7f;
+            // lift-off in a 0.5 g corner at 90 km/h: steer until steady, then close the throttle
+            a.reset({0, 0, -1500}, 0);
+            a.vel = {0, 0, 90 / 3.6f};
+            c = VehicleControls{};
+            c.absoluteSteer = true;
+            float steady = 0;
+            for (int i = 0; i < 360 * 6; i++) {
+                c.steer = 0.18f;
+                c.throttle = a.speed() * 3.6f < 90 ? 0.7f : 0.35f;
+                a.step(c, pad, dt);
+                steady = std::fabs(dot(a.angVel, a.up()));
+            }
+            float base = std::fabs(a.driftAngle()) * 180 / PI;
+            for (int i = 0; i < 360 * 2; i++) {
+                c.throttle = 0;
+                a.step(c, pad, dt);
+                r.liftSlide = std::max(r.liftSlide, std::fabs(a.driftAngle()) * 180 / PI - base);
+                r.liftYawJump = std::max(r.liftYawJump, std::fabs(dot(a.angVel, a.up())) / std::max(steady, 0.01f) - 1);
+            }
+            return r;
+        };
+        Calm o = measure(false), n = measure(true);
+        printf("calm  old: lane change slide %.1f deg, yaw peak %.2f, overshoot %.3f rad/s, settles %.2f s; lift-off +%.1f deg, yaw +%.0f%%\n",
+               o.slide, o.yawPeak, o.overshoot, o.settle, o.liftSlide, o.liftYawJump * 100);
+        printf("calm  new: lane change slide %.1f deg, yaw peak %.2f, overshoot %.3f rad/s, settles %.2f s; lift-off +%.1f deg, yaw +%.0f%%\n",
+               n.slide, n.yawPeak, n.overshoot, n.settle, n.liftSlide, n.liftYawJump * 100);
+        CHECK(n.slide < 4.5f && n.slide < o.slide, "grip setup slides in a lane change (%.1f deg)", n.slide);
+        CHECK(n.yawPeak < o.yawPeak, "grip setup is as twitchy as before (%.2f rad/s)", n.yawPeak);
+        CHECK(n.settle < 1.25f && n.settle <= o.settle + 0.05f, "car keeps wobbling after a lane change (%.2f s)", n.settle);
+        CHECK(n.liftSlide < 1.5f, "lift-off in a corner makes the rear step out (%.1f deg)", n.liftSlide);
+    }
+
+    // 5) Drift: handbrake + power in a constant-radius turn (default setup, then the game's drift mode).
+    for (int mode = 0; mode < 2; mode++) {
         Vehicle d;
+        if (mode == 1) setupDrift(d.setup);
         d.reset(track.sampleAt(-60).pos, heading);
         VehicleControls c;
         c.absoluteSteer = true;
@@ -189,7 +264,7 @@ int main() {
             maxAngle = std::max(maxAngle, a);
             if (t > 1.0f) { sumAngle += a; n++; }
         }
-        printf("drift: max angle %.0f deg, mean after 1 s %.0f deg, speed %.0f km/h, rear slip %.1f m/s\n", maxAngle,
+        printf("drift%s: max angle %.0f deg, mean after 1 s %.0f deg, speed %.0f km/h, rear slip %.1f m/s\n", mode ? " (drift mode)" : "", maxAngle,
                n ? sumAngle / n : 0, d.speed() * 3.6f, d.wheels[2].slipSpeed);
         CHECK(maxAngle > 15, "car does not slide (max %.0f)", maxAngle);
     }

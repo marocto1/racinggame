@@ -49,8 +49,24 @@ otherwise to promote the sale, use or other dealings in this Font Software
 without prior written authorization from the Gnome Foundation or Bitstream
 Inc., respectively.
 
-Everything else (code, track, car, textures, sound) is original and
-generated procedurally by the project.
+2. Recorded sound effects (assets/sounds), CC0 1.0 Universal (public domain dedication)
+   https://creativecommons.org/publicdomain/zero/1.0/
+
+   Taken from Kenney's "Starter Kit Racing", whose README states that the assets
+   included in the package (sprites, 3D models and sound effects) are CC0 licensed:
+   https://github.com/KenneyNL/Starter-Kit-Racing (commit 2f2e5f2, audio/ folder)
+   Converted from Ogg Vorbis to 16-bit mono WAV, 44.1 kHz; otherwise unchanged.
+
+   assets/sounds/engine.wav  <- audio/engine.ogg  author: Kenney (kenney.nl)       license: CC0
+   assets/sounds/impact.wav  <- audio/impact.ogg  author: Kenney (kenney.nl)       license: CC0
+   assets/sounds/skid.wav    <- audio/skid.ogg    author: Landeplage
+                                                  (https://github.com/Landeplage)  license: CC0
+
+   CC0 needs no attribution; it is given here anyway.
+
+Everything else (code, track, car, textures and the remaining sounds: wind, rain,
+gravel rumble, exhaust pops, synthesis fallback) is original and generated
+procedurally by the project.
 
 
 stb_image (engine/thirdparty/stb_image.h) - Sean Barrett, public domain / MIT License.

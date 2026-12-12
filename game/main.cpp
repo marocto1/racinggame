@@ -221,6 +221,7 @@ private:
     VehicleControls readControls(float dt);
     void updateLap(float dt);
     void updateDrift(float dt, float impact);
+    void loadSounds();
     void updateSmoke(float dt);
     void updateCamera(float dt);
     void feedAudio();
@@ -388,6 +389,7 @@ bool Game::init(const Options& o) {
     createContent();
     logf("content: %zu track meshes, %zu triangles, %zu collision triangles", trackMeshes_.size(), trackTris_, world_.triangleCount());
     if (o.sound && o.shot.empty()) { audio_.initAsync(44100); logf("audio: opening device in background"); }
+    loadSounds();
     netInit();
     loadSettings();
     if (!o.name.empty()) nick_ = o.name;
@@ -663,20 +665,10 @@ void Game::selectCar(int car, bool respawn) {
 void Game::applyDriveMode() {
     VehicleSetup& s = car_.setup;
     if (driveMode_ == MODE_DRIFT) {
-        s.tyreMu = 1.15f; s.tyreShape = 1.35f;
-        s.frontGrip = 1.0f; s.rearGrip = 0.95f;
-        s.lsdPreload = 150; s.lsdPowerRamp = 0.8f; s.lsdCoastRamp = 0.5f;
-        s.maxSteer = 52.0f * PI / 180.0f;
-        s.steerAssist = 0.9f;
-        s.arbRear = 16000;
+        setupDrift(s);
         tc_ = false; clutchOnHandbrake_ = true;
     } else {
-        s.tyreMu = 1.30f; s.tyreShape = 1.6f;
-        s.frontGrip = 1.0f; s.rearGrip = 1.10f;
-        s.lsdPreload = 40; s.lsdPowerRamp = 0.25f; s.lsdCoastRamp = 0.15f;
-        s.maxSteer = 34.0f * PI / 180.0f;
-        s.steerAssist = 0.6f;
-        s.arbRear = 13000;
+        setupGrip(s);
         tc_ = true; clutchOnHandbrake_ = false;
     }
     abs_ = true;
@@ -1128,6 +1120,26 @@ void Game::feedAudio() {
     std::vector<float> buf(n);
     sound_.generate(buf.data(), n, audio_.sampleRate(), si);
     audio_.submit(buf.data(), n);
+}
+
+// Recorded sounds (assets/sounds, CC0, see THIRD_PARTY_NOTICES.txt). Missing files fall back to synthesis.
+void Game::loadSounds() {
+    struct { const char* file; int clip; float baseRpm; int loopFade; } list[] = {
+        {"sounds/engine.wav", CarSound::CLIP_ENGINE, 1800.0f, 4096},
+        {"sounds/skid.wav", CarSound::CLIP_SKID, 0.0f, 4096},
+        {"sounds/impact.wav", CarSound::CLIP_IMPACT, 0.0f, 0},
+    };
+    for (auto& e : list) {
+        std::vector<uint8_t> bytes;
+        SoundClip clip;
+        if (!platformReadFile(e.file, bytes) || !decodeWav(bytes.data(), bytes.size(), clip)) {
+            logf("sound %s: missing, using synthesis", e.file);
+            continue;
+        }
+        if (e.loopFade > 0) makeLoop(clip, e.loopFade);
+        logf("sound %s: %.2f s at %d Hz", e.file, clip.pcm.size() / (float)clip.rate, clip.rate);
+        sound_.setClip(e.clip, std::move(clip), e.baseRpm);
+    }
 }
 
 void Game::text(float x, float y, const std::string& s, float scale, Vec4 c, bool shadow) {

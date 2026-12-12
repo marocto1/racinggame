@@ -56,6 +56,7 @@ done
 
 # ---------------------------------------------------------------- package
 cp -r "$ROOT/assets/models" "$WORK/stage/assets/models"
+cp -r "$ROOT/assets/sounds" "$WORK/stage/assets/sounds"
 rm -f "$WORK/unsigned.apk" "$WORK/aligned.apk"
 aapt package -f -M "$ROOT/android/AndroidManifest.xml" -S "$ROOT/android/res" -A "$WORK/stage/assets" \
     -I "$ANDROID_JAR" -F "$WORK/unsigned.apk"
